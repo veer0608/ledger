@@ -199,17 +199,17 @@ def test_concurrent_sweeps_of_one_buffer_move_it_once(pool, conn, hotel, make_ac
 
 # ------------------------------------------------------------------ API
 
-def test_api_pays_a_merchant_group_and_shows_unswept(pool, hotel, make_account):
+def test_api_pays_a_merchant_group_and_shows_unswept(api, hotel, make_account):
     merchant, buffers = hotel
     alice = make_account("alice", 1_000)
-    with TestClient(create_app(pool)) as client:
-        hd = {"Idempotency-Key": "checkout-1", "Client-Id": "shop"}
-        r = client.post("/transfers", headers=hd, json={"from_account": alice, "to_group": "merchant:hotel",
-                                                         "amount": 250})
-        assert r.status_code == 201
-        assert r.json()["entries"][1]["account_id"] in buffers
-        m = client.get(f"/accounts/{merchant}").json()
-        assert (m["balance"], m["unswept"]) == (0, 250)
-        bad = client.post("/transfers", headers={"Idempotency-Key": "x", "Client-Id": "shop"},
-                          json={"from_group": "merchant:hotel", "to_account": alice, "amount": 1})
-        assert (bad.status_code, bad.json()["error"]) == (422, "receive_buffer")
+    client = api("shop", grants=["alice", "merchant:hotel"])
+    hd = {"Idempotency-Key": "checkout-1"}
+    r = client.post("/transfers", headers=hd, json={"from_account": alice, "to_group": "merchant:hotel",
+                                                     "amount": 250})
+    assert r.status_code == 201
+    assert r.json()["entries"][1]["account_id"] in buffers
+    m = client.get(f"/accounts/{merchant}").json()
+    assert (m["balance"], m["unswept"]) == (0, 250)
+    bad = client.post("/transfers", headers={"Idempotency-Key": "x"},
+                      json={"from_group": "merchant:hotel", "to_account": alice, "amount": 1})
+    assert (bad.status_code, bad.json()["error"]) == (422, "receive_buffer")

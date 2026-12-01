@@ -2,10 +2,20 @@
 
     uvicorn ledger.api:app
 
-There is no authentication: this is the ledger core, meant to sit behind a
-service that owns auth and sets the Client-Id header from it. Here the header
-is trusted as given, so it scopes idempotency keys between honest clients; it
-does not stop one client from claiming to be another.
+Every request carries `Authorization: Bearer <key>`. The key identifies the
+client, which scopes its idempotency keys and decides what it may touch:
+
+- an account it opened, or one the owner granted it, it may spend from,
+  hold on and read; any other account it may only pay into;
+- a transaction it may reverse, and a hold capture or void, only if it made it;
+- anything it may not see answers 404, as if it did not exist, so ids
+  cannot be probed;
+- ledger-wide views (trial balance, groups, the full audit) are for admin
+  clients. GET /health is public and says only whether the books are sound.
+
+Clients, keys and grants are the owner's to manage:
+`python -m ledger.migrate --client NAME`, `--rotate NAME`, `--revoke NAME`,
+`--grant NAME ACCOUNT_OR_GROUP`.
 
 The service connects as ledger_app, which cannot create an account that may
 go negative. Settlement accounts and mints are made by the owner with
@@ -28,7 +38,6 @@ from . import core, db
 # strict: 1.5, "100" and true are all rejected rather than coerced.
 Amount = Annotated[int, Field(strict=True, gt=0, le=core.MAX_AMOUNT)]
 IdempotencyKey = Annotated[str, Header(min_length=1, max_length=255)]
-ClientId = Annotated[str, Header(min_length=1, max_length=100)]
 
 
 class AccountIn(BaseModel):
@@ -91,9 +100,32 @@ def create_app(pool: ConnectionPool | None = None) -> FastAPI:
         with request.app.state.pool.connection() as c:
             yield c
 
+    def client(authorization: Annotated[str | None, Header()] = None, c=Depends(conn)) -> dict:
+        scheme, _, key = (authorization or "").partition(" ")
+        who = core.authenticate(c, key.strip()) if scheme.lower() == "bearer" else None
+        if who is None:
+            raise core.Unauthorized("send Authorization: Bearer <key>; the key is missing, unknown or revoked")
+        return who
+
+    def usable(c, who: dict, account_id: int) -> None:
+        if not core.can_use(c, who, account_id):
+            raise core.NotFound(f"account {account_id} not found")
+
+    def admin(who: dict) -> None:
+        if not who["is_admin"]:
+            raise core.Forbidden("this view is for admin clients")
+
+    def own_hold(c, who: dict, hold_id: int) -> dict:
+        hold = core.get_hold(c, hold_id)
+        if hold["client_id"] != who["id"] and not who["is_admin"]:
+            raise core.NotFound(f"hold {hold_id} not found")
+        return hold
+
     @app.exception_handler(core.LedgerError)
     async def ledger_error(request: Request, exc: core.LedgerError):
-        return JSONResponse(status_code=exc.status, content={"error": exc.code, "detail": str(exc)})
+        headers = {"WWW-Authenticate": "Bearer"} if exc.status == 401 else None
+        return JSONResponse(status_code=exc.status, content={"error": exc.code, "detail": str(exc)},
+                            headers=headers)
 
     def posted(c, result: core.Posted, response: Response) -> dict:
         if result.replayed:
@@ -102,61 +134,76 @@ def create_app(pool: ConnectionPool | None = None) -> FastAPI:
         return core.get_transaction(c, result.transaction_id)
 
     @app.post("/accounts", status_code=201)
-    def create_account(body: AccountIn, c=Depends(conn)):
-        return core.create_account(c, body.name, body.currency)
+    def create_account(body: AccountIn, who: dict = Depends(client), c=Depends(conn)):
+        return core.create_account(c, body.name, body.currency, owner=who["id"])
 
     @app.get("/accounts/{account_id}")
-    def get_account(account_id: int, c=Depends(conn)):
+    def get_account(account_id: int, who: dict = Depends(client), c=Depends(conn)):
+        usable(c, who, account_id)
         return core.get_account(c, account_id)
 
     @app.get("/accounts/{account_id}/balance")
-    def get_balance_at(account_id: int, at: Annotated[AwareDatetime, Query()], c=Depends(conn)):
+    def get_balance_at(account_id: int, at: Annotated[AwareDatetime, Query()], who: dict = Depends(client), c=Depends(conn)):
         """Balance at a moment (with a timezone). `final` once the books are closed through it."""
+        usable(c, who, account_id)
         return core.balance_at(c, account_id, at)
 
+    @app.get("/accounts/{account_id}/statement")
+    def get_statement(account_id: int, who: dict = Depends(client), limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+                      c=Depends(conn)):
+        usable(c, who, account_id)
+        return core.statement(c, account_id, limit)
+
     @app.get("/trial-balance")
-    def get_trial_balance(at: Annotated[AwareDatetime, Query()], c=Depends(conn)):
+    def get_trial_balance(at: Annotated[AwareDatetime, Query()], who: dict = Depends(client), c=Depends(conn)):
         """Every non-zero balance at a moment, and the total per currency, which must be zero."""
+        admin(who)
         return core.trial_balance(c, at)
 
     @app.get("/periods")
-    def get_periods(c=Depends(conn)):
+    def get_periods(who: dict = Depends(client), c=Depends(conn)):
         return {"closed_through": core.closed_through(c)}
 
     @app.get("/groups/{name}")
-    def get_group(name: str, c=Depends(conn)):
+    def get_group(name: str, who: dict = Depends(client), c=Depends(conn)):
+        admin(who)
         return core.group_balance(c, name)
 
-    @app.get("/accounts/{account_id}/statement")
-    def get_statement(account_id: int, limit: Annotated[int, Query(ge=1, le=1000)] = 100, c=Depends(conn)):
-        return core.statement(c, account_id, limit)
-
     @app.post("/transfers", status_code=201)
-    def create_transfer(body: TransferIn, response: Response, idempotency_key: IdempotencyKey,
-                        client_id: ClientId, c=Depends(conn)):
+    def create_transfer(body: TransferIn, response: Response, idempotency_key: IdempotencyKey, who: dict = Depends(client),
+                        c=Depends(conn)):
         def side(account, group):
-            return account if group is None else core.shard_for(c, group, client=client_id, key=idempotency_key)
+            return account if group is None else core.shard_for(c, group, client=who["id"], key=idempotency_key)
 
-        result = core.transfer(c, client=client_id, key=idempotency_key,
-                               from_account=side(body.from_account, body.from_group),
+        source = side(body.from_account, body.from_group)
+        usable(c, who, source)  # spending needs ownership or a grant; paying into an account does not
+        result = core.transfer(c, client=who["id"], key=idempotency_key, from_account=source,
                                to_account=side(body.to_account, body.to_group), amount=body.amount,
                                memo=body.memo, external_ref=body.external_ref)
         return posted(c, result, response)
 
     @app.get("/transactions/{transaction_id}")
-    def get_transaction(transaction_id: int, c=Depends(conn)):
-        return core.get_transaction(c, transaction_id)
+    def get_transaction(transaction_id: int, who: dict = Depends(client), c=Depends(conn)):
+        txn = core.get_transaction(c, transaction_id)
+        if not (txn["client_id"] == who["id"] or who["is_admin"]
+                or any(core.can_use(c, who, e["account_id"]) for e in txn["entries"])):
+            raise core.NotFound(f"transaction {transaction_id} not found")
+        return txn
 
     @app.post("/transactions/{transaction_id}/reverse", status_code=201)
     def reverse_transaction(transaction_id: int, response: Response, idempotency_key: IdempotencyKey,
-                            client_id: ClientId, c=Depends(conn)):
-        result = core.reverse(c, client=client_id, key=idempotency_key, transaction_id=transaction_id)
+                            who: dict = Depends(client), c=Depends(conn)):
+        original = core.get_transaction(c, transaction_id)
+        if original["client_id"] != who["id"] and not who["is_admin"]:
+            raise core.NotFound(f"transaction {transaction_id} not found")
+        result = core.reverse(c, client=who["id"], key=idempotency_key, transaction_id=transaction_id)
         return posted(c, result, response)
 
     @app.post("/holds", status_code=201)
-    def create_hold(body: HoldIn, response: Response, idempotency_key: IdempotencyKey,
-                    client_id: ClientId, c=Depends(conn)):
-        result = core.authorize(c, client=client_id, key=idempotency_key, account=body.account,
+    def create_hold(body: HoldIn, response: Response, idempotency_key: IdempotencyKey, who: dict = Depends(client),
+                    c=Depends(conn)):
+        usable(c, who, body.account)
+        result = core.authorize(c, client=who["id"], key=idempotency_key, account=body.account,
                                 payee=body.payee, amount=body.amount,
                                 expires_in=timedelta(seconds=body.expires_in_seconds))
         if result.replayed:
@@ -165,22 +212,31 @@ def create_app(pool: ConnectionPool | None = None) -> FastAPI:
         return core.get_hold(c, result.hold_id)
 
     @app.get("/holds/{hold_id}")
-    def get_hold(hold_id: int, c=Depends(conn)):
-        return core.get_hold(c, hold_id)
+    def get_hold(hold_id: int, who: dict = Depends(client), c=Depends(conn)):
+        return own_hold(c, who, hold_id)
 
     @app.post("/holds/{hold_id}/capture", status_code=201)
-    def capture_hold(hold_id: int, response: Response, idempotency_key: IdempotencyKey,
-                     client_id: ClientId, body: CaptureIn | None = None, c=Depends(conn)):
-        result = core.capture(c, client=client_id, key=idempotency_key, hold_id=hold_id,
+    def capture_hold(hold_id: int, response: Response, idempotency_key: IdempotencyKey, who: dict = Depends(client),
+                     body: CaptureIn | None = None, c=Depends(conn)):
+        own_hold(c, who, hold_id)
+        result = core.capture(c, client=who["id"], key=idempotency_key, hold_id=hold_id,
                               amount=body.amount if body else None)
         return posted(c, result, response)
 
     @app.post("/holds/{hold_id}/void")
-    def void_hold(hold_id: int, c=Depends(conn)):
+    def void_hold(hold_id: int, who: dict = Depends(client), c=Depends(conn)):
+        own_hold(c, who, hold_id)
         return core.void(c, hold_id=hold_id)
 
     @app.get("/health")
     def health(c=Depends(conn)):
+        """Public: only whether the books are sound. The full report is GET /audit, for admins."""
+        ok = core.check_invariants(c)["ok"]
+        return JSONResponse(status_code=200 if ok else 500, content={"ok": ok})
+
+    @app.get("/audit")
+    def audit(who: dict = Depends(client), c=Depends(conn)):
+        admin(who)
         report = core.check_invariants(c)
         report["outbox"] = core.outbox_status(c)
         return JSONResponse(status_code=200 if report["ok"] else 500, content=jsonable_encoder(report))

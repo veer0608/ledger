@@ -110,21 +110,22 @@ def test_concurrent_deposits_through_the_group(pool, conn, bank, make_account):
 # --------------------------------------------------------------------- API
 
 @pytest.fixture
-def client(pool):
-    with TestClient(create_app(pool)) as c:
-        yield c
+def client(api, bank):
+    # The deposit webhook client is granted the whole settlement group.
+    return api("webhooks", grants=["bank:hdfc"], admin=False)
 
 
-def test_api_transfer_from_a_group(client, bank, make_account):
+def test_api_transfer_from_a_group(client, bank, make_account, api):
     alice = make_account("alice")
-    hd = {"Idempotency-Key": "dep-1", "Client-Id": "webhooks"}
+    hd = {"Idempotency-Key": "dep-1"}
     body = {"from_group": "bank:hdfc", "to_account": alice, "amount": 250, "external_ref": "UTR1"}
     r = client.post("/transfers", headers=hd, json=body)
     assert r.status_code == 201
     assert r.json()["entries"][0]["account_id"] in bank
     again = client.post("/transfers", headers=hd, json=body)
     assert (again.status_code, again.json()["id"]) == (200, r.json()["id"])
-    assert client.get("/groups/bank:hdfc").json()["balance"] == -250
+    assert client.get("/groups/bank:hdfc").status_code == 403  # ledger-wide view: admins only
+    assert api("ops", admin=True).get("/groups/bank:hdfc").json()["balance"] == -250
 
 
 @pytest.mark.parametrize("body", [
@@ -132,12 +133,12 @@ def test_api_transfer_from_a_group(client, bank, make_account):
     {"from_account": 1, "from_group": "bank:hdfc", "to_account": 2, "amount": 1},
 ])
 def test_api_needs_exactly_one_source(client, body):
-    r = client.post("/transfers", headers={"Idempotency-Key": "k", "Client-Id": "c"}, json=body)
+    r = client.post("/transfers", headers={"Idempotency-Key": "k"}, json=body)
     assert r.status_code == 422
 
 
 def test_api_unknown_group_is_404(client, make_account):
     alice = make_account("alice")
-    r = client.post("/transfers", headers={"Idempotency-Key": "k", "Client-Id": "c"},
+    r = client.post("/transfers", headers={"Idempotency-Key": "k"},
                     json={"from_group": "nope", "to_account": alice, "amount": 1})
     assert r.status_code == 404

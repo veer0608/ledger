@@ -39,7 +39,7 @@ def pool(owner_url):
 @pytest.fixture(autouse=True)
 def clean(owner_pool):
     with owner_pool.connection() as conn:
-        conn.execute("TRUNCATE ledger_closes, outbox, entries, transactions, accounts RESTART IDENTITY CASCADE")
+        conn.execute("TRUNCATE ledger_closes, outbox, entries, transactions, client_grants, accounts, api_clients RESTART IDENTITY CASCADE")
     yield
 
 
@@ -84,3 +84,30 @@ def make_account(conn, owner_conn):
 
 def balance(conn, account_id: int) -> int:
     return core.get_account(conn, account_id)["balance"]
+
+
+@pytest.fixture
+def api(pool, owner_conn):
+    """Factory for HTTP test clients, each authenticated as its own API client.
+
+        shop = api("shop-1", grants=["mint"])     # may spend from the mint as well as its own accounts
+        ops = api("ops", admin=True)
+    """
+    from fastapi.testclient import TestClient
+
+    from ledger.api import create_app
+
+    made = []
+
+    def make(name: str, *, admin: bool = False, grants=()):
+        key = core.create_client(owner_conn, name, admin=admin)
+        for target in grants:
+            core.grant(owner_conn, name, target)
+        client = TestClient(create_app(pool), headers={"Authorization": f"Bearer {key}"})
+        client.__enter__()
+        made.append(client)
+        return client
+
+    yield make
+    for client in made:
+        client.__exit__(None, None, None)

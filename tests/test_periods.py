@@ -200,16 +200,16 @@ def test_statement_reads_only_what_it_returns_and_still_adds_up(conn, pair):
 
 # --------------------------------------------------------------------- API
 
-def test_api_balance_at_and_trial_balance(pool, conn, pair):
+def test_api_balance_at_and_trial_balance(api, conn, pair):
     alice, bob = pair
     pay(conn, "p1", alice, bob, 250)
     t = db_now(conn)
     core.close_period(conn, t)
-    with TestClient(create_app(pool)) as client:
-        r = client.get(f"/accounts/{bob}/balance", params={"at": t.isoformat()})
-        assert (r.status_code, r.json()["balance"], r.json()["final"]) == (200, 250, True)
-        tb = client.get("/trial-balance", params={"at": t.isoformat()}).json()
-        assert tb["balanced"] and tb["totals"] == {"INR": 0}
-        naive = client.get(f"/accounts/{bob}/balance", params={"at": "2026-11-27T10:00:00"})
-        assert naive.status_code == 422
-        assert client.get("/periods").json()["closed_through"] is not None
+    client = api("ops", admin=True)
+    r = client.get(f"/accounts/{bob}/balance", params={"at": t.isoformat()})
+    assert (r.status_code, r.json()["balance"], r.json()["final"]) == (200, 250, True)
+    tb = client.get("/trial-balance", params={"at": t.isoformat()}).json()
+    assert tb["balanced"] and tb["totals"] == {"INR": 0}
+    naive = client.get(f"/accounts/{bob}/balance", params={"at": "2026-11-27T10:00:00"})
+    assert naive.status_code == 422
+    assert client.get("/periods").json()["closed_through"] is not None

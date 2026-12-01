@@ -331,14 +331,14 @@ def test_authorize_retry_storm_holds_once(pool, conn, shop):
 # --------------------------------------------------------------------- API
 
 @pytest.fixture
-def client(pool):
-    with TestClient(create_app(pool)) as c:
-        yield c
+def client(api, shop):
+    # Alice's account was opened outside the API, so the shop is granted it.
+    return api("shop-1", grants=["alice"])
 
 
 def test_api_hold_lifecycle(client, conn, shop):
     alice, merchant = shop
-    h = {"Idempotency-Key": "h1", "Client-Id": "shop-1"}
+    h = {"Idempotency-Key": "h1"}
     r = client.post("/holds", headers=h, json={"account": alice, "payee": merchant, "amount": 500})
     assert r.status_code == 201
     hold_id = r.json()["id"]
@@ -346,7 +346,7 @@ def test_api_hold_lifecycle(client, conn, shop):
     assert (again.status_code, again.headers.get("Idempotent-Replayed")) == (200, "true")
     assert client.get(f"/accounts/{alice}").json()["available"] == 500
 
-    cap = client.post(f"/holds/{hold_id}/capture", headers={"Idempotency-Key": "c1", "Client-Id": "shop-1"},
+    cap = client.post(f"/holds/{hold_id}/capture", headers={"Idempotency-Key": "c1"},
                       json={"amount": 450})
     assert cap.status_code == 201
     assert cap.json()["entries"] == [{"account_id": alice, "amount": -450}, {"account_id": merchant, "amount": 450}]
@@ -356,9 +356,9 @@ def test_api_hold_lifecycle(client, conn, shop):
 
 def test_api_capture_without_body_takes_all(client, shop):
     alice, merchant = shop
-    hd = {"Idempotency-Key": "h1", "Client-Id": "shop-1"}
+    hd = {"Idempotency-Key": "h1"}
     hold_id = client.post("/holds", headers=hd, json={"account": alice, "payee": merchant, "amount": 200}).json()["id"]
-    cap = client.post(f"/holds/{hold_id}/capture", headers={"Idempotency-Key": "c1", "Client-Id": "shop-1"})
+    cap = client.post(f"/holds/{hold_id}/capture", headers={"Idempotency-Key": "c1"})
     assert cap.status_code == 201
     assert client.get(f"/holds/{hold_id}").json()["captured_amount"] == 200
 
@@ -369,6 +369,6 @@ def test_api_capture_without_body_takes_all(client, shop):
 ])
 def test_api_rejects_bad_holds(client, shop, body):
     alice, merchant = shop
-    r = client.post("/holds", headers={"Idempotency-Key": "h1", "Client-Id": "s"},
+    r = client.post("/holds", headers={"Idempotency-Key": "h1"},
                     json={"account": alice, "payee": merchant, **body})
     assert r.status_code == 422

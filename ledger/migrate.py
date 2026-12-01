@@ -3,6 +3,11 @@
     python -m ledger.migrate
     python -m ledger.migrate --system-account bank:hdfc INR
     python -m ledger.migrate --receive-buffers merchant:hotel 8
+    python -m ledger.migrate --client wallet-app            # prints its API key, once
+    python -m ledger.migrate --client ops --admin
+    python -m ledger.migrate --grant wallet-app bank:hdfc   # an account or a whole group
+    python -m ledger.migrate --rotate wallet-app
+    python -m ledger.migrate --revoke wallet-app
 
 DATABASE_URL is the owner. LEDGER_APP_PASSWORD sets ledger_app's password
 (otherwise one is generated into .ledger-app-password).
@@ -32,6 +37,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--receive-buffers", nargs=2, action="append", default=[], metavar=("ACCOUNT", "N"),
                     help="give a busy account that may not go negative N buffers that take its payments "
                          "(repeatable)")
+    ap.add_argument("--client", action="append", default=[], metavar="NAME",
+                    help="create an API client and print its key, which is shown only this once")
+    ap.add_argument("--admin", action="store_true", help="with --client: may read ledger-wide views")
+    ap.add_argument("--grant", nargs=2, action="append", default=[], metavar=("CLIENT", "ACCOUNT_OR_GROUP"),
+                    help="let a client spend from, hold on and read an account it does not own")
+    ap.add_argument("--rotate", action="append", default=[], metavar="NAME", help="issue a client a new key")
+    ap.add_argument("--revoke", action="append", default=[], metavar="NAME", help="stop a client's key working")
     args = ap.parse_args(argv)
 
     owner = db.database_url()
@@ -60,6 +72,18 @@ def main(argv: list[str] | None = None) -> int:
             ids = core.create_receive_buffers(conn, merchant, int(n))
             print(f"receive buffers for {name}: created {len(ids)}, ids {ids[0]}..{ids[-1]}; "
                   f"pay into the group {name!r}")
+        for name in args.client:
+            key = core.create_client(conn, name, admin=args.admin)
+            print(f"client {name}{' (admin)' if args.admin else ''}: key {key}")
+            print("  store it now: only its hash is kept, so it cannot be shown again")
+        for name, target in args.grant:
+            ids = core.grant(conn, name, target)
+            print(f"client {name}: may now use {target} ({len(ids)} account(s))")
+        for name in args.rotate:
+            print(f"client {name}: new key {core.rotate_key(conn, name)}; the old one no longer works")
+        for name in args.revoke:
+            core.revoke_client(conn, name)
+            print(f"client {name}: revoked")
     return 0
 
 

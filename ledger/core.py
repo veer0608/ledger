@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import secrets
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import timedelta
@@ -37,6 +38,11 @@ CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 class LedgerError(Exception):
     status = 400
     code = "bad_request"
+
+
+class Unauthorized(LedgerError):
+    status = 401
+    code = "unauthorized"
 
 
 class Forbidden(LedgerError):
@@ -133,8 +139,11 @@ def _check_amount(amount: object) -> None:
 # ---------------------------------------------------------------- accounts
 
 def create_account(conn, name: str, currency: str, allow_negative: bool = False,
-                   shard_group: str | None = None) -> dict:
-    """allow_negative accounts (mints, settlement accounts) and shards need the owner role."""
+                   shard_group: str | None = None, owner: str | None = None) -> dict:
+    """allow_negative accounts (mints, settlement accounts) and shards need the owner role.
+
+    `owner` is the API client that opened the account; it alone may spend from it.
+    """
     _check_text(name, "account name", 200, required=True)
     if not CURRENCY_RE.match(currency or ""):
         raise LedgerError("currency must be a 3-letter ISO code such as INR")
@@ -148,8 +157,11 @@ def create_account(conn, name: str, currency: str, allow_negative: bool = False,
         _check_text(shard_group, "shard group", 200, required=True)
         cols.append("shard_group")
         vals.append(shard_group)
+    if owner is not None:
+        cols.append("owner_client")
+        vals.append(owner)
     query = f"""INSERT INTO accounts ({", ".join(cols)}) VALUES ({", ".join(["%s"] * len(cols))})
-                RETURNING id, name, currency, allow_negative, shard_group, balance, created_at"""
+                RETURNING id, name, currency, allow_negative, shard_group, owner_client, balance, created_at"""
     try:
         return _cur(conn).execute(query, vals).fetchone()
     except errors.UniqueViolation:
@@ -160,7 +172,8 @@ def create_account(conn, name: str, currency: str, allow_negative: bool = False,
 
 def get_account(conn, account_id: int) -> dict:
     row = _cur(conn).execute(
-        """SELECT a.id, a.name, a.currency, a.allow_negative, a.shard_group, a.receives_for, a.balance, a.held,
+        """SELECT a.id, a.name, a.currency, a.allow_negative, a.shard_group, a.receives_for, a.owner_client,
+                  a.balance, a.held,
                   a.balance - a.held AS available,
                   (SELECT coalesce(sum(b.balance), 0) FROM accounts b WHERE b.receives_for = a.id) AS unswept,
                   a.created_at
@@ -170,6 +183,87 @@ def get_account(conn, account_id: int) -> dict:
     if row is None:
         raise NotFound(f"account {account_id} not found")
     return row
+
+
+# ----------------------------------------------------------------- clients
+#
+# The API authenticates a client by its key and then decides what it may
+# touch. These functions are the owner's (create, rotate, revoke, grant) and
+# the API's (authenticate, can_use). The core operations below them do not
+# check ownership: jobs, the demo and migrations are trusted callers, and the
+# API is the boundary where an outside request becomes one of them.
+
+KEY_PREFIX = "lk_"
+
+
+def _hash_key(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def create_client(conn, name: str, admin: bool = False) -> str:
+    """Owner only. Returns the new client's key, which is not stored and cannot be shown again."""
+    _check_text(name, "client name", 100, required=True)
+    key = KEY_PREFIX + secrets.token_urlsafe(32)
+    try:
+        conn.execute("INSERT INTO api_clients (id, key_hash, is_admin) VALUES (%s, %s, %s)",
+                     (name, _hash_key(key), admin))
+    except errors.UniqueViolation:
+        raise Conflict(f"client {name!r} already exists; rotate its key instead") from None
+    except errors.InsufficientPrivilege:
+        raise Forbidden("only the database owner can create clients") from None
+    return key
+
+
+def rotate_key(conn, name: str) -> str:
+    """Owner only. Issues a new key; the old one stops working at once. Also reinstates a revoked client."""
+    key = KEY_PREFIX + secrets.token_urlsafe(32)
+    if conn.execute("UPDATE api_clients SET key_hash = %s, revoked_at = NULL WHERE id = %s RETURNING id",
+                    (_hash_key(key), name)).fetchone() is None:
+        raise NotFound(f"client {name!r} not found")
+    return key
+
+
+def revoke_client(conn, name: str) -> None:
+    """Owner only. The client's key stops working; its accounts and history stay."""
+    if conn.execute("UPDATE api_clients SET revoked_at = now() WHERE id = %s RETURNING id",
+                    (name,)).fetchone() is None:
+        raise NotFound(f"client {name!r} not found")
+
+
+def grant(conn, name: str, target: str) -> list[int]:
+    """Owner only. Lets client `name` use an account, or every account of a shard group, by name."""
+    ids = [r[0] for r in conn.execute(
+        "SELECT id FROM accounts WHERE name = %s OR shard_group = %s ORDER BY id", (target, target))]
+    if not ids:
+        raise NotFound(f"no account or group named {target!r}")
+    try:
+        conn.cursor().executemany(
+            "INSERT INTO client_grants (client_id, account_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+            [(name, i) for i in ids])
+    except errors.ForeignKeyViolation:
+        raise NotFound(f"client {name!r} not found") from None
+    return ids
+
+
+def authenticate(conn, key: str | None) -> dict | None:
+    """The live client holding `key`, or None. Looked up by hash, so the key itself is never compared."""
+    if not key or not key.startswith(KEY_PREFIX) or len(key) > 200:
+        return None
+    return _cur(conn).execute(
+        "SELECT id, is_admin FROM api_clients WHERE key_hash = %s AND revoked_at IS NULL",
+        (_hash_key(key),)).fetchone()
+
+
+def can_use(conn, client: dict, account_id: int) -> bool:
+    """May this client spend from, hold on, or read this account?"""
+    if client["is_admin"]:
+        return conn.execute("SELECT 1 FROM accounts WHERE id = %s", (account_id,)).fetchone() is not None
+    return conn.execute(
+        """SELECT 1 FROM accounts a
+           WHERE a.id = %(a)s
+             AND (a.owner_client = %(c)s
+                  OR EXISTS (SELECT 1 FROM client_grants g WHERE g.client_id = %(c)s AND g.account_id = a.id))""",
+        {"a": account_id, "c": client["id"]}).fetchone() is not None
 
 
 def create_shard_group(conn, name: str, currency: str, shards: int) -> list[int]:

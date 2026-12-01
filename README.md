@@ -30,6 +30,8 @@ can disable any trigger.
 | History cannot be edited or wiped | no `UPDATE`/`DELETE`/`TRUNCATE` grant; row triggers also stop the owner's edits | `test_app_role_is_refused[truncate history]` |
 | The app cannot make a mint | column-level `INSERT` grant excludes `allow_negative` | `test_app_role_is_refused[open a mint]` |
 | Entries are written with their transaction, never added to it later | composite foreign key on `(transaction_id, currency, created_at)` | `test_cannot_append_entries_to_an_old_transaction` |
+| A client spends only from accounts it owns or was granted | the API authenticates a key (only its SHA-256 is stored) and checks ownership before any debit, hold or read | `test_auth::test_a_shop_cannot_spend_from_anothers_account` |
+| Another client's ids cannot be probed | an account, transaction or hold the caller may not see answers exactly like a missing one: 404 `not_found` | `test_another_shops_account_answers_404_like_a_missing_one` |
 | No currency mixing | composite foreign keys tie each entry's currency to its account and transaction | `test_entry_currency_must_match_account` |
 | Money on hold cannot be spent | the balance floor is `balance - held >= 0`; `held` is derived from pending holds by trigger | `test_holds::test_holds_and_transfers_race_for_the_same_money` |
 | A hold resolves exactly once | guard trigger allows only pending to captured, voided or expired | `test_capture_versus_void_race` |
@@ -55,7 +57,7 @@ found by attacking it, then fixed, then the attack was rerun:
 | The "database guarantees" were bypassable: the app connected as a superuser that owned the tables | `UPDATE accounts SET allow_negative = true` then overdraw; `ALTER TABLE ... DISABLE TRIGGER`; `TRUNCATE entries`; `SET session_replication_role = replica` | separate owner and `ledger_app` roles; the app gets `SELECT`, column-level `INSERT` and two `SECURITY DEFINER` functions, nothing else |
 | One UTR could be credited twice | webhook redelivered under a fresh idempotency key: alice credited 500 twice | one live posting per `external_ref`, enforced in the database |
 | Reconciliation could report "all clean" while hiding a missing deposit | the period was inferred from the first and last bank lines, so a ledger entry dated before the first one was silently dropped, exit code 0 | `--from` / `--to` are required; a statement line outside the period is an error |
-| Idempotency keys were global | two shops both sending `checkout-1`: the second shop's identical payment got a "success" replay and never ran | keys are scoped per `Client-Id` |
+| Idempotency keys were global | two shops both sending `checkout-1`: the second shop's identical payment got a "success" replay and never ran | keys are scoped per client (now the authenticated client, not a header) |
 | A NUL byte in `memo` was a 500 | `"memo": "a\u0000b"` | control characters rejected with a 400 |
 | Balance overflow was a 500 | about 9,300 maximum-size deposits into one account | mapped to a 400 |
 | Money could move inside an old transaction (found later, while designing period close) | as the app role, append a -700 and a +700 entry to a transaction committed earlier: the sum stays zero, so the balance check passed, and 700 moved with no new posting, no idempotency key and no event, while the audit still said ok | an entry must carry its transaction's `created_at` through a composite foreign key; `now()` is fixed for a database transaction and the app cannot set `created_at`, so only the transaction that wrote the row can add entries to it. On a database where it already happened, the upgrade fails and names the entry |
@@ -84,6 +86,8 @@ protection is removed. Each one was checked by breaking the code on purpose:
 | Postings skip the shared period lock | a close does not wait for a posting in flight; the race test's audit finds a snapshot that missed money (3 runs of 3) |
 | Remove the refusal of a posting that started before the close | it lands inside the closed period and the snapshot no longer matches its entries |
 | Lock accounts `FOR UPDATE` instead of `FOR NO KEY UPDATE` | postings racing a close deadlock, 5 runs of 5: see below |
+| The API skips the ownership check on a transfer's source | a shop spends another shop's money, and mints itself a million from the settlement account |
+| The API lets any client reverse, capture or void | another client undoes a payment or captures a hold it did not open |
 | Drop the `created_at` foreign key on entries | a balanced pair appended to an old transaction moves 700 |
 | Remove the database's sweep-only rule for buffers | two raw-SQL tests pay a stranger out of a buffer |
 | Remove the application's check that a buffer cannot pay | **all money tests still pass**: the database refuses; only the API's error code changes, to `insufficient_funds` |
@@ -465,26 +469,55 @@ the owner can do. The service then runs with `APP_DATABASE_URL` pointing at
 `ledger_app` and never sees the owner's credentials. Locally, with neither
 set, all of this happens automatically against the bundled Postgres.
 
+API clients are the owner's too. Each gets a key, printed once; only its
+SHA-256 is stored (the key is 32 random bytes, so there is nothing to
+brute-force and a slow password hash would only add latency):
+
+```powershell
+.venv\Scripts\python -m ledger.migrate --client wallet-app
+.venv\Scripts\python -m ledger.migrate --client webhooks --grant webhooks bank:hdfc
+.venv\Scripts\python -m ledger.migrate --client ops --admin
+.venv\Scripts\python -m ledger.migrate --rotate wallet-app    # new key; the old one stops at once
+.venv\Scripts\python -m ledger.migrate --revoke wallet-app
+```
+
+What a client may do:
+
+- **Its own accounts** (opened through the API with its key), and accounts
+  it is granted, it may spend from, hold money on and read. Any other
+  account it may only pay into.
+- **A transaction it posted** it may reverse; **a hold it opened** it may
+  capture or void. A transaction is visible to its poster and to the owners
+  of the accounts it moved.
+- **Anything else answers 404**, exactly as a missing id does, so a client
+  cannot learn which ids exist.
+- **Admin clients** also get the ledger-wide views: `/audit`, `/groups/...`,
+  `/trial-balance`.
+
+The core functions do not check ownership. Jobs, migrations and the demo
+are trusted callers; the API is where an outside request becomes one of them.
+
 ### API
 
-`.venv\Scripts\uvicorn ledger.api:app`, then open `/docs`.
+`.venv\Scripts\uvicorn ledger.api:app`, then open `/docs`. Every route except `/health` needs `Authorization: Bearer <key>`; a missing, unknown or revoked key is a 401.
 
 | Endpoint | |
 |---|---|
 | `POST /accounts` | create an account (never one that may go negative) |
 | `GET /accounts/{id}` | balance, held, available, and for a merchant with buffers, `unswept` |
 | `GET /accounts/{id}/statement` | entries with running balance |
-| `POST /transfers` | requires `Idempotency-Key` and `Client-Id`; each side is `from_account`/`to_account` (an id) or `from_group`/`to_group` (a shard group, or a merchant with receive buffers, which can only be paid into); 201 when new, 200 plus `Idempotent-Replayed: true` on a retry, 409 for a reused key or an already-posted `external_ref` |
+| `POST /transfers` | requires `Idempotency-Key`; each side is `from_account`/`to_account` (an id) or `from_group`/`to_group` (a shard group, or a merchant with receive buffers, which can only be paid into); 201 when new, 200 plus `Idempotent-Replayed: true` on a retry, 409 for a reused key or an already-posted `external_ref` |
 | `GET /groups/{name}` | a shard group's total balance |
 | `GET /accounts/{id}/balance?at=` | balance at a moment (with a timezone); `final` once the books are closed through it |
 | `GET /trial-balance?at=` | every non-zero balance at a moment, totals per currency |
 | `GET /periods` | how far the books are closed |
-| `POST /transactions/{id}/reverse` | requires `Idempotency-Key` and `Client-Id` |
-| `POST /holds` | `{account, payee, amount, expires_in_seconds}`; requires `Idempotency-Key` and `Client-Id`; default expiry 7 days, at most 30 |
+| `POST /transactions/{id}/reverse` | requires `Idempotency-Key`; only the client that posted it |
+| `POST /holds` | `{account, payee, amount, expires_in_seconds}`; requires `Idempotency-Key`; default expiry 7 days, at most 30 |
 | `GET /holds/{id}` | status, amounts, expiry, `lapsed` |
-| `POST /holds/{id}/capture` | optional `{amount}` for a partial capture; requires `Idempotency-Key` and `Client-Id`; returns the transaction |
+| `POST /holds/{id}/capture` | optional `{amount}` for a partial capture; requires `Idempotency-Key`; only the client that opened the hold; returns the transaction |
 | `POST /holds/{id}/void` | release; 409 if already captured or expired |
-| `GET /health` | full invariant audit, 500 if anything disagrees; also the event backlog |
+| `GET /health` | public: `{"ok": true}`, or 500 if any invariant fails |
+| `GET /audit` | admin: the full invariant report and the event backlog |
 
 ## Decisions
 
@@ -521,8 +554,12 @@ Measured or seen, not fixed:
 - **Latency is simulated, not real.** The benchmark's proxy adds delay on one
   machine; it is not a network between two hosts, and it cannot simulate
   round trips under about 3 ms.
-- **`Client-Id` is trusted as sent.** It keeps honest clients' keys apart. It
-  does not stop one client claiming to be another; that is the auth layer's job.
+- **Ownership is enforced at the API, not in the database.** Every client
+  shares the one `ledger_app` role, so the database cannot tell clients
+  apart; it records the owner, and the API checks it. Someone holding the
+  app role's credentials is not limited by ownership (they still cannot mint
+  money or rewrite history).
+- **No rate limiting, and no key expiry.** Keys last until rotated or revoked.
 - **The schema is re-applied on local startup**, which briefly locks tables.
   In a deployment, `ledger.migrate` runs once and the service only connects.
 - **A close holds every posting back while it runs.** It waits for postings in
@@ -551,5 +588,5 @@ ledger/jobs.py      scheduled jobs (hold expiry, buffer sweep, daily close)
 ledger/relay.py     delivers outbox events as signed webhooks
 ledger/bench.py     throughput: one hot account vs shards or buffers vs none
 ledger/demo.py      end-to-end run
-tests/              220 tests: core, holds, shard groups, receive buffers, closing the books, events and the relay, raw-SQL attacks as the app role, races, API, reconciliation
+tests/              236 tests: core, holds, shard groups, receive buffers, closing the books, events and the relay, API keys and ownership, raw-SQL attacks as the app role, races, API, reconciliation
 ```

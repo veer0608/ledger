@@ -87,6 +87,35 @@ BEGIN
     END IF;
 END $$;
 
+-- API clients. Each holds one key; only its SHA-256 is stored. The key is
+-- 32 random bytes, so a fast hash is enough: there is nothing to brute-force,
+-- unlike a password. Created, rotated and revoked by the owner only.
+CREATE TABLE IF NOT EXISTS api_clients (
+    id         text        PRIMARY KEY CHECK (length(id) BETWEEN 1 AND 100),
+    key_hash   text        NOT NULL UNIQUE CHECK (key_hash ~ '^[0-9a-f]{64}$'),
+    is_admin   boolean     NOT NULL DEFAULT false,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    revoked_at timestamptz
+);
+
+-- The client that opened an account owns it. System accounts (settlement,
+-- mints, shards, buffers) have no owner and are used through grants.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = current_schema() AND table_name = 'accounts' AND column_name = 'owner_client') THEN
+        ALTER TABLE accounts ADD COLUMN owner_client text REFERENCES api_clients (id);
+    END IF;
+END $$;
+
+-- A grant lets a client use an account it does not own: debit it, hold on
+-- it, read it. A payment webhook client is granted the bank settlement shards.
+CREATE TABLE IF NOT EXISTS client_grants (
+    client_id  text   NOT NULL REFERENCES api_clients (id),
+    account_id bigint NOT NULL REFERENCES accounts (id),
+    PRIMARY KEY (client_id, account_id)
+);
+
 CREATE TABLE IF NOT EXISTS transactions (
     id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     -- Idempotency keys are scoped to the client that sent them, so two
@@ -736,7 +765,12 @@ GRANT SELECT ON accounts, transactions, entries, ledger_drift TO ledger_app;
 -- Column-level INSERT grants: the app cannot set a balance, cannot backdate
 -- created_at, and cannot create an account with allow_negative (a mint).
 -- Those are created by the owner.
-GRANT INSERT (name, currency) ON accounts TO ledger_app;
+GRANT INSERT (name, currency, owner_client) ON accounts TO ledger_app;
+
+-- Clients: the service reads them to authenticate and authorise. Only the
+-- owner creates a client, rotates a key, revokes one or grants an account.
+REVOKE ALL ON api_clients, client_grants FROM PUBLIC, ledger_app;
+GRANT SELECT ON api_clients, client_grants TO ledger_app;
 GRANT INSERT (client_id, idempotency_key, request_hash, currency, memo, external_ref, reverses_id)
     ON transactions TO ledger_app;
 GRANT INSERT (transaction_id, account_id, currency, amount) ON entries TO ledger_app;
