@@ -86,6 +86,11 @@ class CurrencyMismatch(LedgerError):
     code = "currency_mismatch"
 
 
+class Disputed(Conflict):
+    """A disputed payment is refunded by the dispute's outcome, never by a reversal."""
+    code = "disputed"
+
+
 class PeriodClosed(Conflict):
     """The books closed while this request was in flight. Retrying with the same key is safe."""
     code = "period_closed"
@@ -508,6 +513,8 @@ def reverse(conn, *, client: str, key: str, transaction_id: int) -> Posted:
     original = get_transaction(conn, transaction_id)
     if original["reverses_id"] is not None:
         raise LedgerError("cannot reverse a reversal; post a new transfer instead")
+    if conn.execute("SELECT 1 FROM disputes WHERE transaction_id = %s", (transaction_id,)).fetchone():
+        raise Disputed(f"transaction {transaction_id} is disputed; its outcome decides any refund")
     legs = [(e["account_id"], -e["amount"]) for e in original["entries"]]
     return _post(conn, client=client, key=key, request_hash=request_hash, legs=legs,
                  memo=f"reversal of transaction {transaction_id}",
@@ -542,6 +549,8 @@ def _claim_transaction(cur, client: str, key: str, request_hash: str, currency: 
     except errors.CheckViolation as exc:
         if exc.diag.constraint_name == "period_closed":
             raise PeriodClosed(exc.diag.message_primary) from None
+        if exc.diag.constraint_name == "reversal_of_disputed":
+            raise Disputed(exc.diag.message_primary) from None
         raise
     return None if row is None else row["id"]
 
@@ -847,8 +856,11 @@ def check_invariants(conn) -> dict:
     held_drift = cur.execute("SELECT * FROM ledger_held_drift ORDER BY id").fetchall()
     missing_events = cur.execute("SELECT * FROM ledger_missing_events ORDER BY subject, id").fetchall()
     snapshot_drift = cur.execute("SELECT * FROM ledger_snapshot_drift ORDER BY account_id, as_of").fetchall()
+    dispute_drift = cur.execute("SELECT * FROM ledger_dispute_drift ORDER BY currency").fetchall()
     return {
-        "ok": not (drift or unbalanced or nonzero or held_drift or missing_events or snapshot_drift),
+        "ok": not (drift or unbalanced or nonzero or held_drift or missing_events or snapshot_drift
+                   or dispute_drift),
+        "dispute_drift": dispute_drift,
         "snapshot_drift": snapshot_drift,
         "missing_events": missing_events,
         "balance_drift": drift,

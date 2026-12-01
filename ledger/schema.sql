@@ -629,6 +629,181 @@ WHERE h.status <> 'pending'
 
 
 -- Audit view: committed facts with no event. Should always be empty.
+-- ---------------------------------------------------------------- disputes
+-- A dispute (a chargeback) challenges a payment after it settled. Opening one
+-- moves the disputed amount out of the merchant into a suspense account for
+-- its currency, where it waits for the outcome:
+--   won   the merchant proved the payment: the money goes back to it
+--   lost  the payer was right: the money goes to the payer
+-- A dispute resolves once, and a payment cannot be both disputed and
+-- reversed, either of which would refund it twice.
+CREATE TABLE IF NOT EXISTS dispute_suspense (
+    currency   char(3) PRIMARY KEY,
+    account_id bigint  NOT NULL UNIQUE,
+    FOREIGN KEY (account_id, currency) REFERENCES accounts (id, currency)
+);
+
+CREATE TABLE IF NOT EXISTS disputes (
+    id                   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    client_id            text        NOT NULL CHECK (length(client_id) BETWEEN 1 AND 100),
+    idempotency_key      text        NOT NULL CHECK (length(idempotency_key) BETWEEN 1 AND 255),
+    request_hash         text        NOT NULL,
+    transaction_id       bigint      NOT NULL UNIQUE REFERENCES transactions (id),  -- one dispute per payment
+    payer_account        bigint      NOT NULL,
+    merchant_account     bigint      NOT NULL,
+    currency             char(3)     NOT NULL,
+    amount               bigint      NOT NULL CHECK (amount > 0),
+    reason               text        CHECK (length(reason) <= 200),
+    status               text        NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'won', 'lost')),
+    open_transaction_id  bigint      NOT NULL UNIQUE REFERENCES transactions (id),
+    close_transaction_id bigint      UNIQUE REFERENCES transactions (id),
+    opened_at            timestamptz NOT NULL DEFAULT now(),
+    resolved_at          timestamptz,
+    UNIQUE (client_id, idempotency_key),
+    FOREIGN KEY (payer_account, currency)    REFERENCES accounts (id, currency),
+    FOREIGN KEY (merchant_account, currency) REFERENCES accounts (id, currency),
+    CHECK (payer_account <> merchant_account),
+    CHECK ((status = 'open') = (close_transaction_id IS NULL)),
+    CHECK ((status = 'open') = (resolved_at IS NULL))
+);
+
+
+-- What may be disputed, and how a dispute may change. Disputing a payment
+-- reads its reversal state, and reversing one reads its dispute state (the
+-- trigger after this); both postings lock the merchant's row first, so the
+-- two cannot both pass.
+CREATE OR REPLACE FUNCTION ledger_dispute_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'disputes are never deleted' USING ERRCODE = 'restrict_violation';
+    END IF;
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.status <> 'open' THEN
+            RAISE EXCEPTION 'a dispute starts open' USING ERRCODE = 'check_violation';
+        END IF;
+        IF EXISTS (SELECT 1 FROM transactions WHERE id = NEW.transaction_id AND reverses_id IS NOT NULL) THEN
+            RAISE EXCEPTION 'transaction % is itself a reversal', NEW.transaction_id
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'dispute_target';
+        END IF;
+        IF EXISTS (SELECT 1 FROM transactions WHERE reverses_id = NEW.transaction_id) THEN
+            RAISE EXCEPTION 'transaction % was reversed; there is nothing left to dispute', NEW.transaction_id
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'dispute_target';
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM entries WHERE transaction_id = NEW.transaction_id
+                       AND account_id = NEW.merchant_account AND amount >= NEW.amount)
+           OR NOT EXISTS (SELECT 1 FROM entries WHERE transaction_id = NEW.transaction_id
+                          AND account_id = NEW.payer_account AND amount < 0) THEN
+            RAISE EXCEPTION 'transaction % did not pay % from account % to account %', NEW.transaction_id,
+                NEW.amount, NEW.payer_account, NEW.merchant_account
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'dispute_target';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF OLD.status <> 'open' THEN
+        RAISE EXCEPTION 'dispute % is already %', OLD.id, OLD.status USING ERRCODE = 'restrict_violation';
+    END IF;
+    IF NEW.status = 'open' THEN
+        RAISE EXCEPTION 'an update to dispute % must resolve it', OLD.id USING ERRCODE = 'restrict_violation';
+    END IF;
+    IF (NEW.id, NEW.client_id, NEW.idempotency_key, NEW.request_hash, NEW.transaction_id, NEW.payer_account,
+        NEW.merchant_account, NEW.currency, NEW.amount, NEW.reason, NEW.open_transaction_id, NEW.opened_at)
+       IS DISTINCT FROM
+       (OLD.id, OLD.client_id, OLD.idempotency_key, OLD.request_hash, OLD.transaction_id, OLD.payer_account,
+        OLD.merchant_account, OLD.currency, OLD.amount, OLD.reason, OLD.open_transaction_id, OLD.opened_at) THEN
+        RAISE EXCEPTION 'only the resolution of dispute % can change', OLD.id USING ERRCODE = 'restrict_violation';
+    END IF;
+    RETURN NEW;
+END $$;
+
+DROP TRIGGER IF EXISTS disputes_guard ON disputes;
+CREATE TRIGGER disputes_guard
+    BEFORE INSERT OR UPDATE OR DELETE ON disputes
+    FOR EACH ROW EXECUTE FUNCTION ledger_dispute_guard();
+
+
+CREATE OR REPLACE FUNCTION ledger_not_disputed() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.reverses_id IS NOT NULL AND EXISTS (SELECT 1 FROM disputes WHERE transaction_id = NEW.reverses_id) THEN
+        RAISE EXCEPTION 'transaction % is disputed; its outcome decides any refund', NEW.reverses_id
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'reversal_of_disputed';
+    END IF;
+    RETURN NEW;
+END $$;
+
+DROP TRIGGER IF EXISTS transactions_not_disputed ON transactions;
+CREATE TRIGGER transactions_not_disputed
+    BEFORE INSERT ON transactions
+    FOR EACH ROW EXECUTE FUNCTION ledger_not_disputed();
+
+
+-- At COMMIT, the money moved is exactly the dispute: open takes amount from
+-- the merchant into suspense; won returns it to the merchant; lost pays the payer.
+CREATE OR REPLACE FUNCTION ledger_check_dispute_money() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    suspense bigint;
+    txn      bigint;
+    expect   bigint[][];
+BEGIN
+    SELECT account_id INTO suspense FROM dispute_suspense WHERE currency = NEW.currency;
+    IF TG_OP = 'INSERT' THEN
+        txn := NEW.open_transaction_id;
+        expect := ARRAY[[NEW.merchant_account, -NEW.amount], [suspense, NEW.amount]];
+    ELSIF NEW.status = 'won' THEN
+        txn := NEW.close_transaction_id;
+        expect := ARRAY[[suspense, -NEW.amount], [NEW.merchant_account, NEW.amount]];
+    ELSE
+        txn := NEW.close_transaction_id;
+        expect := ARRAY[[suspense, -NEW.amount], [NEW.payer_account, NEW.amount]];
+    END IF;
+    IF (SELECT array_agg(ARRAY[account_id, amount] ORDER BY account_id, amount) FROM entries WHERE transaction_id = txn)
+       IS DISTINCT FROM
+       (SELECT array_agg(ARRAY[expect[i][1], expect[i][2]] ORDER BY expect[i][1], expect[i][2])
+        FROM generate_subscripts(expect, 1) i) THEN
+        RAISE EXCEPTION 'dispute % is % but transaction % does not move % as that requires',
+            NEW.id, NEW.status, txn, NEW.amount
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'dispute_moves_its_amount';
+    END IF;
+    RETURN NULL;
+END $$;
+
+DROP TRIGGER IF EXISTS disputes_money ON disputes;
+CREATE CONSTRAINT TRIGGER disputes_money
+    AFTER INSERT OR UPDATE ON disputes
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION ledger_check_dispute_money();
+
+
+CREATE OR REPLACE FUNCTION ledger_emit_dispute() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+BEGIN
+    INSERT INTO outbox (event_type, subject_id, payload)
+    VALUES (CASE NEW.status WHEN 'open' THEN 'dispute.opened' ELSE 'dispute.' || NEW.status END,
+            NEW.id,
+            jsonb_build_object(
+                'dispute_id', NEW.id, 'transaction_id', NEW.transaction_id, 'payer_account', NEW.payer_account,
+                'merchant_account', NEW.merchant_account, 'currency', NEW.currency, 'amount', NEW.amount,
+                'reason', NEW.reason, 'status', NEW.status, 'opened_at', NEW.opened_at,
+                'resolved_at', NEW.resolved_at));
+    RETURN NULL;
+END $$;
+
+DROP TRIGGER IF EXISTS disputes_emit ON disputes;
+CREATE TRIGGER disputes_emit
+    AFTER INSERT OR UPDATE ON disputes
+    FOR EACH ROW EXECUTE FUNCTION ledger_emit_dispute();
+
+
+-- Audit view: a suspense account holding anything but its open disputes.
+CREATE OR REPLACE VIEW ledger_dispute_drift AS
+SELECT s.currency, a.balance,
+       coalesce((SELECT sum(d.amount) FROM disputes d WHERE d.currency = s.currency AND d.status = 'open'), 0)
+           AS open_disputes
+FROM dispute_suspense s
+JOIN accounts a ON a.id = s.account_id
+WHERE a.balance <> coalesce((SELECT sum(d.amount) FROM disputes d
+                             WHERE d.currency = s.currency AND d.status = 'open'), 0);
+
+
 CREATE OR REPLACE VIEW ledger_missing_events AS
 SELECT 'transaction' AS subject, t.id
 FROM transactions t
@@ -638,7 +813,13 @@ SELECT 'hold', h.id
 FROM holds h
 WHERE NOT EXISTS (SELECT 1 FROM outbox o WHERE o.subject_id = h.id AND o.event_type = 'hold.authorized')
    OR (h.status <> 'pending'
-       AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.subject_id = h.id AND o.event_type = 'hold.' || h.status));
+       AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.subject_id = h.id AND o.event_type = 'hold.' || h.status))
+UNION ALL
+SELECT 'dispute', d.id
+FROM disputes d
+WHERE NOT EXISTS (SELECT 1 FROM outbox o WHERE o.subject_id = d.id AND o.event_type = 'dispute.opened')
+   OR (d.status <> 'open'
+       AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.subject_id = d.id AND o.event_type = 'dispute.' || d.status));
 
 
 -- ----------------------------------------------------------- currencies
@@ -943,6 +1124,15 @@ REVOKE ALL ON outbox, ledger_missing_events FROM PUBLIC, ledger_app;
 GRANT SELECT ON outbox, ledger_missing_events TO ledger_app;
 GRANT UPDATE (attempts, next_attempt_at, delivered_at, dead_at, last_error) ON outbox TO ledger_app;
 
+-- Disputes: the app opens and resolves them through the resolution columns;
+-- the guard and the money check decide what is legal. Suspense accounts are
+-- the owner's.
+REVOKE ALL ON disputes, dispute_suspense, ledger_dispute_drift FROM PUBLIC, ledger_app;
+GRANT SELECT ON disputes, dispute_suspense, ledger_dispute_drift TO ledger_app;
+GRANT INSERT (client_id, idempotency_key, request_hash, transaction_id, payer_account, merchant_account, currency,
+              amount, reason, open_transaction_id) ON disputes TO ledger_app;
+GRANT UPDATE (status, close_transaction_id, resolved_at) ON disputes TO ledger_app;
+
 -- FX: the app asks for quotes (naming only the pair and the amount) and
 -- records trades; rates and positions are the owner's.
 REVOKE ALL ON currencies, fx_rates, fx_positions, fx_quotes, fx_trades FROM PUBLIC, ledger_app;
@@ -957,6 +1147,6 @@ REVOKE ALL ON ledger_closes, balance_snapshots, ledger_snapshot_drift FROM PUBLI
 GRANT SELECT ON ledger_closes, balance_snapshots, ledger_snapshot_drift TO ledger_app;
 
 REVOKE ALL ON FUNCTION ledger_apply_entry(), ledger_hold_apply(), ledger_lock_accounts(bigint[]),
-    ledger_emit_transaction(), ledger_emit_hold(), ledger_close_period(timestamptz) FROM PUBLIC;
+    ledger_emit_transaction(), ledger_emit_hold(), ledger_emit_dispute(), ledger_close_period(timestamptz) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION ledger_close_period(timestamptz) TO ledger_app;
 GRANT EXECUTE ON FUNCTION ledger_lock_accounts(bigint[]) TO ledger_app;

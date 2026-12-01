@@ -4,7 +4,8 @@ A double-entry ledger on Postgres: the part of a payments company that decides
 whether money moved. Transfers are idempotent, balances stay correct under
 concurrent load (including on the one account every payment touches),
 history is append-only, a bank reference is credited at most once, money can be held and captured later the way a card authorisation works,
-money can move between currencies at a rate the database sets,
+money can move between currencies at a rate the database sets, a settled
+payment can be disputed and refunded at most once,
 every change is published as a signed webhook event that cannot be lost or
 invented, the books close daily into snapshots that answer "what was the
 balance then", and a reconciliation job checks the ledger against a bank
@@ -34,6 +35,7 @@ can disable any trigger.
 | A client spends only from accounts it owns or was granted | the API authenticates a key (only its SHA-256 is stored) and checks ownership before any debit, hold or read | `test_auth::test_a_shop_cannot_spend_from_anothers_account` |
 | Another client's ids cannot be probed | an account, transaction or hold the caller may not see answers exactly like a missing one: 404 `not_found` | `test_another_shops_account_answers_404_like_a_missing_one` |
 | A cross-currency trade moves exactly what its quote says, once | the database prices the quote from the latest rate; a deferred trigger checks both transactions against it; `UNIQUE (quote_id)` | `test_fx::test_racing_trades_spend_a_quote_once` |
+| A disputed payment is refunded at most once | a dispute resolves once (guard trigger); a disputed payment cannot be reversed and a reversed one cannot be disputed, checked by the app and by triggers on both tables | `test_disputes::test_disputes_and_reversals_racing_never_both_win` |
 | No currency mixing | composite foreign keys tie each entry's currency to its account and transaction | `test_entry_currency_must_match_account` |
 | Money on hold cannot be spent | the balance floor is `balance - held >= 0`; `held` is derived from pending holds by trigger | `test_holds::test_holds_and_transfers_race_for_the_same_money` |
 | A hold resolves exactly once | guard trigger allows only pending to captured, voided or expired | `test_capture_versus_void_race` |
@@ -93,6 +95,9 @@ protection is removed. Each one was checked by breaking the code on purpose:
 | `fx.trade` skips its own "quote already used" check | **all tests still pass**: the trade's transaction keys are derived from the quote, so a second spend collides on them, and `UNIQUE (quote_id)` is behind that |
 | ...and the derived keys and `UNIQUE (quote_id)` go too | 11 racing trades spend one quote more than once |
 | Remove the deferred check that a trade matches its quote | raw SQL records a $10 quote against a trade that pays Rs 900 |
+| Dispute and reversal skip their cross-checks, in the app and the database | a payment is both disputed and reversed: refunded twice |
+| ...only the app's cross-checks | money stays safe, the triggers refuse; one test fails because the refusal now arrives as `insufficient_funds` |
+| Remove the deferred check that a dispute moves its amount | raw SQL opens a dispute of 600 that moves 100 |
 | Drop the `created_at` foreign key on entries | a balanced pair appended to an old transaction moves 700 |
 | Remove the database's sweep-only rule for buffers | two raw-SQL tests pay a stranger out of a buffer |
 | Remove the application's check that a buffer cannot pay | **all money tests still pass**: the database refuses; only the API's error code changes, to `insufficient_funds` |
@@ -324,6 +329,33 @@ inside the run-to-run noise. The first run with events was disturbed (its
 one-account rounds ranged from 285 to 906) and was run again; the table shows
 the rerun.
 
+## Disputes
+
+```powershell
+.venv\Scripts\python -m ledger.migrate --dispute-suspense INR    # owner; opens disputes:INR
+```
+
+A dispute (a chargeback) challenges a payment after it settled. An admin
+client opens it with `POST /disputes {"transaction_id", "amount"?, "reason"?}`
+and an `Idempotency-Key`, and the disputed amount moves from the merchant into
+`disputes:INR`, where it waits. `POST /disputes/{id}/resolve` with
+`{"outcome": "won"}` returns it to the merchant; `"lost"` pays it to the payer.
+
+- **It resolves once.** A guard trigger allows only open to won or lost, even
+  for the owner. Resolving it again the same way is a no-op, so retries are
+  safe; 16 racing resolutions move the money once.
+- **A payment is refunded at most once.** A disputed payment cannot be
+  reversed, and a reversed one cannot be disputed. Both postings lock the
+  merchant's account first, so they queue, and each side checks the other in
+  the app and in a trigger. The race test gives each merchant other money, so
+  the funds check cannot be what stops the second refund.
+- **The money matches the dispute.** At COMMIT a trigger checks that opening
+  moved exactly the amount from the merchant into suspense, and that the
+  outcome moved it to the right party. The audit checks that each suspense
+  account holds exactly its open disputes.
+- **Events:** `dispute.opened`, `dispute.won`, `dispute.lost`. The merchant
+  and payer can read their dispute; anyone else gets a 404.
+
 ## Between currencies
 
 ```powershell
@@ -549,6 +581,9 @@ are trusted callers; the API is where an outside request becomes one of them.
 | `POST /fx/quotes` | `{from_currency, to_currency, sell_amount}`; the database sets the rate; lives 60 s |
 | `POST /fx/trades` | `{quote_id, from_account, to_account}`; requires `Idempotency-Key`; 409 `quote_used` or `quote_expired` |
 | `GET /fx/trades/{id}` | the trade and its two transactions; only the client that made it |
+| `POST /disputes` | admin; `{transaction_id, amount?, reason?}`; requires `Idempotency-Key`; moves the amount into suspense |
+| `POST /disputes/{id}/resolve` | admin; `{"outcome": "won" or "lost"}`; once |
+| `GET /disputes/{id}` | admin, or the merchant or payer |
 | `POST /transactions/{id}/reverse` | requires `Idempotency-Key`; only the client that posted it |
 | `POST /holds` | `{account, payee, amount, expires_in_seconds}`; requires `Idempotency-Key`; default expiry 7 days, at most 30 |
 | `GET /holds/{id}` | status, amounts, expiry, `lapsed` |
@@ -598,6 +633,12 @@ Measured or seen, not fixed:
   app role's credentials is not limited by ownership (they still cannot mint
   money or rewrite history).
 - **No rate limiting, and no key expiry.** Keys last until rotated or revoked.
+- **A merchant that has spent the money cannot be disputed here.** Opening a
+  dispute needs the amount available, since a customer account may not go
+  negative. A card processor would let the merchant go negative and collect
+  later; that needs a receivable this ledger does not model.
+- **One dispute per payment**, for all or part of it. No second dispute after
+  a first is resolved, no evidence trail, no deadlines.
 - **FX rates are typed in by the owner**, one direction at a time, with no
   spread, fee or feed. The position accounts record exposure; nothing hedges it.
 - **Every trade in a pair locks both position accounts**, so trades in one
@@ -630,7 +671,8 @@ ledger/migrate.py   owner-side setup and system accounts
 ledger/jobs.py      scheduled jobs (hold expiry, buffer sweep, daily close)
 ledger/relay.py     delivers outbox events as signed webhooks
 ledger/fx.py        quotes and trades between currencies
+ledger/disputes.py  chargebacks: open into suspense, resolve once
 ledger/bench.py     throughput: one hot account vs shards or buffers vs none
 ledger/demo.py      end-to-end run
-tests/              250 tests: core, holds, shard groups, receive buffers, currencies, closing the books, events and the relay, API keys and ownership, raw-SQL attacks as the app role, races, API, reconciliation
+tests/              265 tests: core, holds, shard groups, receive buffers, currencies, disputes, closing the books, events and the relay, API keys and ownership, raw-SQL attacks as the app role, races, API, reconciliation
 ```

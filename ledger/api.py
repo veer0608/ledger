@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
@@ -33,7 +33,7 @@ from fastapi.responses import JSONResponse
 from psycopg_pool import ConnectionPool
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
-from . import core, db, fx
+from . import core, db, disputes, fx
 
 # strict: 1.5, "100" and true are all rejected rather than coerced.
 Amount = Annotated[int, Field(strict=True, gt=0, le=core.MAX_AMOUNT)]
@@ -93,6 +93,20 @@ class FxTradeIn(BaseModel):
     quote_id: int
     from_account: int
     to_account: int
+
+
+class DisputeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    transaction_id: int
+    amount: Amount | None = None  # omit to dispute the whole payment
+    reason: Annotated[str | None, Field(max_length=200)] = None
+
+
+class ResolveIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: Literal["won", "lost"]
 
 
 class CaptureIn(BaseModel):
@@ -267,6 +281,32 @@ def create_app(pool: ConnectionPool | None = None) -> FastAPI:
         if t["client_id"] != who["id"] and not who["is_admin"]:
             raise core.NotFound(f"trade {trade_id} not found")
         return t
+
+    @app.post("/disputes", status_code=201)
+    def open_dispute(body: DisputeIn, response: Response, idempotency_key: IdempotencyKey,
+                     who: dict = Depends(client), c=Depends(conn)):
+        """Admin: dispute a settled payment. The amount moves from the merchant into suspense."""
+        admin(who)
+        result = disputes.open_dispute(c, client=who["id"], key=idempotency_key, transaction_id=body.transaction_id,
+                                       amount=body.amount, reason=body.reason)
+        if result.replayed:
+            response.status_code = 200
+            response.headers["Idempotent-Replayed"] = "true"
+        return disputes.get_dispute(c, result.dispute_id)
+
+    @app.post("/disputes/{dispute_id}/resolve")
+    def resolve_dispute(dispute_id: int, body: ResolveIn, who: dict = Depends(client), c=Depends(conn)):
+        """Admin: won returns the money to the merchant, lost pays it to the payer. Once."""
+        admin(who)
+        return disputes.resolve(c, dispute_id=dispute_id, outcome=body.outcome)
+
+    @app.get("/disputes/{dispute_id}")
+    def get_dispute(dispute_id: int, who: dict = Depends(client), c=Depends(conn)):
+        d = disputes.get_dispute(c, dispute_id)
+        if not (who["is_admin"] or core.can_use(c, who, d["merchant_account"])
+                or core.can_use(c, who, d["payer_account"])):
+            raise core.NotFound(f"dispute {dispute_id} not found")
+        return d
 
     @app.get("/health")
     def health(c=Depends(conn)):
