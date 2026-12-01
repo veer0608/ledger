@@ -4,6 +4,7 @@ A double-entry ledger on Postgres: the part of a payments company that decides
 whether money moved. Transfers are idempotent, balances stay correct under
 concurrent load (including on the one account every payment touches),
 history is append-only, a bank reference is credited at most once, money can be held and captured later the way a card authorisation works,
+money can move between currencies at a rate the database sets,
 every change is published as a signed webhook event that cannot be lost or
 invented, the books close daily into snapshots that answer "what was the
 balance then", and a reconciliation job checks the ledger against a bank
@@ -32,6 +33,7 @@ can disable any trigger.
 | Entries are written with their transaction, never added to it later | composite foreign key on `(transaction_id, currency, created_at)` | `test_cannot_append_entries_to_an_old_transaction` |
 | A client spends only from accounts it owns or was granted | the API authenticates a key (only its SHA-256 is stored) and checks ownership before any debit, hold or read | `test_auth::test_a_shop_cannot_spend_from_anothers_account` |
 | Another client's ids cannot be probed | an account, transaction or hold the caller may not see answers exactly like a missing one: 404 `not_found` | `test_another_shops_account_answers_404_like_a_missing_one` |
+| A cross-currency trade moves exactly what its quote says, once | the database prices the quote from the latest rate; a deferred trigger checks both transactions against it; `UNIQUE (quote_id)` | `test_fx::test_racing_trades_spend_a_quote_once` |
 | No currency mixing | composite foreign keys tie each entry's currency to its account and transaction | `test_entry_currency_must_match_account` |
 | Money on hold cannot be spent | the balance floor is `balance - held >= 0`; `held` is derived from pending holds by trigger | `test_holds::test_holds_and_transfers_race_for_the_same_money` |
 | A hold resolves exactly once | guard trigger allows only pending to captured, voided or expired | `test_capture_versus_void_race` |
@@ -88,6 +90,9 @@ protection is removed. Each one was checked by breaking the code on purpose:
 | Lock accounts `FOR UPDATE` instead of `FOR NO KEY UPDATE` | postings racing a close deadlock, 5 runs of 5: see below |
 | The API skips the ownership check on a transfer's source | a shop spends another shop's money, and mints itself a million from the settlement account |
 | The API lets any client reverse, capture or void | another client undoes a payment or captures a hold it did not open |
+| `fx.trade` skips its own "quote already used" check | **all tests still pass**: the trade's transaction keys are derived from the quote, so a second spend collides on them, and `UNIQUE (quote_id)` is behind that |
+| ...and the derived keys and `UNIQUE (quote_id)` go too | 11 racing trades spend one quote more than once |
+| Remove the deferred check that a trade matches its quote | raw SQL records a $10 quote against a trade that pays Rs 900 |
 | Drop the `created_at` foreign key on entries | a balanced pair appended to an old transaction moves 700 |
 | Remove the database's sweep-only rule for buffers | two raw-SQL tests pay a stranger out of a buffer |
 | Remove the application's check that a buffer cannot pay | **all money tests still pass**: the database refuses; only the API's error code changes, to `insufficient_funds` |
@@ -319,6 +324,36 @@ inside the run-to-run noise. The first run with events was disturbed (its
 one-account rounds ranged from 285 to 906) and was run again; the table shows
 the rerun.
 
+## Between currencies
+
+```powershell
+.venv\Scripts\python -m ledger.migrate --fx-rate USD INR 83.25    # owner; opens fx:USD and fx:INR
+```
+
+A payment from a USD wallet to an INR wallet is a quote, then a trade:
+
+1. `POST /fx/quotes {"from_currency": "USD", "to_currency": "INR", "sell_amount": 1000}`.
+   The app names only the pair and the amount. A trigger fills in the latest
+   rate, the amount bought (83,250 paise for $10.00 at 83.25) and an expiry 60
+   seconds out; the app role cannot write those columns.
+2. `POST /fx/trades {"quote_id", "from_account", "to_account"}` with an
+   `Idempotency-Key`. Two transactions commit together: $10.00 from the wallet
+   into `fx:USD`, and Rs 832.50 out of `fx:INR` to the payee.
+
+Each transaction balances in its own currency, so the ledger still sums to
+zero per currency, and the position accounts show what the ledger is long or
+short in each. Amounts convert between minor units with each currency's
+exponent (2 for INR and USD, 0 for JPY, 3 for KWD), rounding half away from
+zero: $3.33 at 151.4 is 504 yen.
+
+- **A quote is spent once.** A retry with the same key replays the trade;
+  any other trade of that quote is a 409 `quote_used`. Three layers stop a
+  second spend, and the mutation table shows each one alone is enough.
+- **A quote is priced once.** A rate set after the quote does not change it.
+- **The trade must match the quote.** At COMMIT a trigger checks that the two
+  transactions move exactly the quoted amounts, through the position
+  accounts, for the client that asked, before the quote expired.
+
 ## Closing the books
 
 ```powershell
@@ -511,6 +546,9 @@ are trusted callers; the API is where an outside request becomes one of them.
 | `GET /accounts/{id}/balance?at=` | balance at a moment (with a timezone); `final` once the books are closed through it |
 | `GET /trial-balance?at=` | every non-zero balance at a moment, totals per currency |
 | `GET /periods` | how far the books are closed |
+| `POST /fx/quotes` | `{from_currency, to_currency, sell_amount}`; the database sets the rate; lives 60 s |
+| `POST /fx/trades` | `{quote_id, from_account, to_account}`; requires `Idempotency-Key`; 409 `quote_used` or `quote_expired` |
+| `GET /fx/trades/{id}` | the trade and its two transactions; only the client that made it |
 | `POST /transactions/{id}/reverse` | requires `Idempotency-Key`; only the client that posted it |
 | `POST /holds` | `{account, payee, amount, expires_in_seconds}`; requires `Idempotency-Key`; default expiry 7 days, at most 30 |
 | `GET /holds/{id}` | status, amounts, expiry, `lapsed` |
@@ -560,6 +598,11 @@ Measured or seen, not fixed:
   app role's credentials is not limited by ownership (they still cannot mint
   money or rewrite history).
 - **No rate limiting, and no key expiry.** Keys last until rotated or revoked.
+- **FX rates are typed in by the owner**, one direction at a time, with no
+  spread, fee or feed. The position accounts record exposure; nothing hedges it.
+- **Every trade in a pair locks both position accounts**, so trades in one
+  pair queue on them. They may go negative, so they could be shard groups;
+  that is not built.
 - **The schema is re-applied on local startup**, which briefly locks tables.
   In a deployment, `ledger.migrate` runs once and the service only connects.
 - **A close holds every posting back while it runs.** It waits for postings in
@@ -586,7 +629,8 @@ ledger/recon.py     statement parser and two-pass matcher
 ledger/migrate.py   owner-side setup and system accounts
 ledger/jobs.py      scheduled jobs (hold expiry, buffer sweep, daily close)
 ledger/relay.py     delivers outbox events as signed webhooks
+ledger/fx.py        quotes and trades between currencies
 ledger/bench.py     throughput: one hot account vs shards or buffers vs none
 ledger/demo.py      end-to-end run
-tests/              236 tests: core, holds, shard groups, receive buffers, closing the books, events and the relay, API keys and ownership, raw-SQL attacks as the app role, races, API, reconciliation
+tests/              250 tests: core, holds, shard groups, receive buffers, currencies, closing the books, events and the relay, API keys and ownership, raw-SQL attacks as the app role, races, API, reconciliation
 ```

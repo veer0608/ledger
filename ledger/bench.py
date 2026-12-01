@@ -37,7 +37,7 @@ USERS = 400
 
 def setup(owner_url: str, shards: int) -> tuple[list[int], list[int]]:
     with psycopg.connect(owner_url, autocommit=True) as owner:
-        owner.execute("TRUNCATE ledger_closes, outbox, entries, transactions, client_grants, accounts, api_clients RESTART IDENTITY CASCADE")
+        owner.execute("TRUNCATE fx_trades, fx_quotes, fx_rates, fx_positions, ledger_closes, outbox, entries, transactions, client_grants, accounts, api_clients RESTART IDENTITY CASCADE")
         if shards == 1:
             sources = [core.create_account(owner, "bank", "INR", allow_negative=True)["id"]]
         else:

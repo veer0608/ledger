@@ -641,6 +641,159 @@ WHERE NOT EXISTS (SELECT 1 FROM outbox o WHERE o.subject_id = h.id AND o.event_t
        AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.subject_id = h.id AND o.event_type = 'hold.' || h.status));
 
 
+-- ----------------------------------------------------------- currencies
+-- A trade between currencies is two transactions, one per currency, each
+-- summing to zero in its own currency, committed together and joined by an
+-- fx_trades row. Money crosses through two position accounts: the INR the
+-- customer pays lands in fx:INR, the USD the payee gets leaves fx:USD.
+-- Their balances are the ledger's exposure in each currency.
+--
+-- The database, not the app, prices a quote: the app names the currencies
+-- and the amount to sell, and a trigger fills in the latest rate, the amount
+-- bought and a 60-second expiry. A quote is used at most once, and a
+-- deferred check confirms the trade moved exactly what the quote says.
+CREATE TABLE IF NOT EXISTS currencies (
+    code     char(3)  PRIMARY KEY CHECK (code ~ '^[A-Z]{3}$'),
+    exponent smallint NOT NULL CHECK (exponent BETWEEN 0 AND 4)  -- minor units: 2 for INR, 0 for JPY
+);
+INSERT INTO currencies (code, exponent) VALUES
+    ('INR', 2), ('USD', 2), ('EUR', 2), ('GBP', 2), ('SGD', 2), ('AED', 2), ('JPY', 0), ('KWD', 3)
+ON CONFLICT (code) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS fx_rates (
+    base   char(3)        NOT NULL REFERENCES currencies (code),
+    quote  char(3)        NOT NULL REFERENCES currencies (code),
+    rate   numeric(24, 12) NOT NULL CHECK (rate > 0),  -- units of quote per unit of base, in major units
+    set_at timestamptz    NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (base, quote, set_at),
+    CHECK (base <> quote)
+);
+
+CREATE TABLE IF NOT EXISTS fx_positions (
+    currency   char(3) PRIMARY KEY REFERENCES currencies (code),
+    account_id bigint  NOT NULL UNIQUE,
+    FOREIGN KEY (account_id, currency) REFERENCES accounts (id, currency)
+);
+
+CREATE TABLE IF NOT EXISTS fx_quotes (
+    id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    client_id     text        NOT NULL CHECK (length(client_id) BETWEEN 1 AND 100),
+    from_currency char(3)     NOT NULL REFERENCES currencies (code),
+    to_currency   char(3)     NOT NULL REFERENCES currencies (code),
+    sell_amount   bigint      NOT NULL CHECK (sell_amount > 0),
+    rate          numeric(24, 12) NOT NULL,
+    buy_amount    bigint      NOT NULL CHECK (buy_amount > 0),
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    expires_at    timestamptz NOT NULL,
+    CHECK (from_currency <> to_currency),
+    CHECK (expires_at > created_at)
+);
+
+CREATE TABLE IF NOT EXISTS fx_trades (
+    id                  bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    client_id           text        NOT NULL,
+    idempotency_key     text        NOT NULL CHECK (length(idempotency_key) BETWEEN 1 AND 255),
+    request_hash        text        NOT NULL,
+    quote_id            bigint      NOT NULL UNIQUE REFERENCES fx_quotes (id),  -- a quote is used once
+    from_account        bigint      NOT NULL REFERENCES accounts (id),
+    to_account          bigint      NOT NULL REFERENCES accounts (id),
+    sell_transaction_id bigint      NOT NULL UNIQUE REFERENCES transactions (id),
+    buy_transaction_id  bigint      NOT NULL UNIQUE REFERENCES transactions (id),
+    created_at          timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (client_id, idempotency_key),
+    CHECK (sell_transaction_id <> buy_transaction_id)
+);
+
+DROP TRIGGER IF EXISTS fx_rates_append_only ON fx_rates;
+CREATE TRIGGER fx_rates_append_only BEFORE UPDATE OR DELETE ON fx_rates
+    FOR EACH ROW EXECUTE FUNCTION ledger_append_only();
+DROP TRIGGER IF EXISTS fx_quotes_append_only ON fx_quotes;
+CREATE TRIGGER fx_quotes_append_only BEFORE UPDATE OR DELETE ON fx_quotes
+    FOR EACH ROW EXECUTE FUNCTION ledger_append_only();
+DROP TRIGGER IF EXISTS fx_trades_append_only ON fx_trades;
+CREATE TRIGGER fx_trades_append_only BEFORE UPDATE OR DELETE ON fx_trades
+    FOR EACH ROW EXECUTE FUNCTION ledger_append_only();
+
+
+-- Price a quote from the latest rate. Whatever the inserter put in rate,
+-- buy_amount or expires_at is overwritten (the app role cannot name those
+-- columns anyway). Rounding is half away from zero, to the target's minor unit.
+CREATE OR REPLACE FUNCTION ledger_price_quote() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    r      numeric;
+    e_from smallint;
+    e_to   smallint;
+BEGIN
+    SELECT rate INTO r FROM fx_rates
+    WHERE base = NEW.from_currency AND quote = NEW.to_currency
+    ORDER BY set_at DESC LIMIT 1;
+    IF r IS NULL THEN
+        RAISE EXCEPTION 'no rate for % to %', NEW.from_currency, NEW.to_currency
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'fx_no_rate';
+    END IF;
+    SELECT exponent INTO e_from FROM currencies WHERE code = NEW.from_currency;
+    SELECT exponent INTO e_to FROM currencies WHERE code = NEW.to_currency;
+    NEW.rate := r;
+    NEW.buy_amount := round(NEW.sell_amount * r * power(10::numeric, e_to - e_from));
+    NEW.created_at := now();
+    NEW.expires_at := now() + interval '60 seconds';
+    IF NEW.buy_amount <= 0 THEN
+        RAISE EXCEPTION '% % is too small to buy any %', NEW.sell_amount, NEW.from_currency, NEW.to_currency
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'fx_too_small';
+    END IF;
+    RETURN NEW;
+END $$;
+
+DROP TRIGGER IF EXISTS fx_quotes_price ON fx_quotes;
+CREATE TRIGGER fx_quotes_price BEFORE INSERT ON fx_quotes
+    FOR EACH ROW EXECUTE FUNCTION ledger_price_quote();
+
+
+-- At COMMIT: the trade's quote is this client's and still live, and its two
+-- transactions are exactly the quote: the payer gives sell_amount to the
+-- from-currency position, and the to-currency position gives buy_amount to
+-- the payee, each in its own currency.
+CREATE OR REPLACE FUNCTION ledger_check_fx_trade() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    q        fx_quotes;
+    pos_from bigint;
+    pos_to   bigint;
+BEGIN
+    SELECT * INTO q FROM fx_quotes WHERE id = NEW.quote_id;
+    IF q.client_id <> NEW.client_id THEN
+        RAISE EXCEPTION 'quote % belongs to another client', q.id USING ERRCODE = 'check_violation';
+    END IF;
+    IF NEW.created_at > q.expires_at THEN
+        RAISE EXCEPTION 'quote % expired at %', q.id, q.expires_at
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'fx_quote_expired';
+    END IF;
+    SELECT account_id INTO pos_from FROM fx_positions WHERE currency = q.from_currency;
+    SELECT account_id INTO pos_to FROM fx_positions WHERE currency = q.to_currency;
+    IF (SELECT currency FROM transactions WHERE id = NEW.sell_transaction_id) <> q.from_currency
+       OR (SELECT currency FROM transactions WHERE id = NEW.buy_transaction_id) <> q.to_currency
+       OR (SELECT array_agg(ARRAY[account_id, amount] ORDER BY account_id, amount)
+           FROM entries WHERE transaction_id = NEW.sell_transaction_id)
+          IS DISTINCT FROM
+          (SELECT array_agg(ARRAY[a, m] ORDER BY a, m)
+           FROM (VALUES (NEW.from_account, -q.sell_amount), (pos_from, q.sell_amount)) v (a, m))
+       OR (SELECT array_agg(ARRAY[account_id, amount] ORDER BY account_id, amount)
+           FROM entries WHERE transaction_id = NEW.buy_transaction_id)
+          IS DISTINCT FROM
+          (SELECT array_agg(ARRAY[a, m] ORDER BY a, m)
+           FROM (VALUES (pos_to, -q.buy_amount), (NEW.to_account, q.buy_amount)) v (a, m)) THEN
+        RAISE EXCEPTION 'trade % does not move what quote % says', NEW.id, q.id
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'fx_trade_matches_quote';
+    END IF;
+    RETURN NULL;
+END $$;
+
+DROP TRIGGER IF EXISTS fx_trades_match_quote ON fx_trades;
+CREATE CONSTRAINT TRIGGER fx_trades_match_quote
+    AFTER INSERT ON fx_trades
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION ledger_check_fx_trade();
+
+
 -- ---------------------------------------------------------- closing periods
 -- Closing the books through a moment T records every account's balance as of
 -- T (a snapshot) and makes it final. A balance at any past date is then the
@@ -789,6 +942,14 @@ GRANT UPDATE (status, captured_amount, capture_transaction_id, resolved_at) ON h
 REVOKE ALL ON outbox, ledger_missing_events FROM PUBLIC, ledger_app;
 GRANT SELECT ON outbox, ledger_missing_events TO ledger_app;
 GRANT UPDATE (attempts, next_attempt_at, delivered_at, dead_at, last_error) ON outbox TO ledger_app;
+
+-- FX: the app asks for quotes (naming only the pair and the amount) and
+-- records trades; rates and positions are the owner's.
+REVOKE ALL ON currencies, fx_rates, fx_positions, fx_quotes, fx_trades FROM PUBLIC, ledger_app;
+GRANT SELECT ON currencies, fx_rates, fx_positions, fx_quotes, fx_trades TO ledger_app;
+GRANT INSERT (client_id, from_currency, to_currency, sell_amount) ON fx_quotes TO ledger_app;
+GRANT INSERT (client_id, idempotency_key, request_hash, quote_id, from_account, to_account,
+              sell_transaction_id, buy_transaction_id) ON fx_trades TO ledger_app;
 
 -- Periods: the app reads snapshots and may close a past period through the
 -- function, which is the only writer. It cannot write a snapshot itself.

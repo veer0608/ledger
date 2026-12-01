@@ -8,6 +8,7 @@
     python -m ledger.migrate --grant wallet-app bank:hdfc   # an account or a whole group
     python -m ledger.migrate --rotate wallet-app
     python -m ledger.migrate --revoke wallet-app
+    python -m ledger.migrate --fx-rate USD INR 83.25         # also opens fx:USD and fx:INR positions
 
 DATABASE_URL is the owner. LEDGER_APP_PASSWORD sets ledger_app's password
 (otherwise one is generated into .ledger-app-password).
@@ -24,7 +25,7 @@ import argparse
 
 import psycopg
 
-from . import core, db
+from . import core, db, fx
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -44,6 +45,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="let a client spend from, hold on and read an account it does not own")
     ap.add_argument("--rotate", action="append", default=[], metavar="NAME", help="issue a client a new key")
     ap.add_argument("--revoke", action="append", default=[], metavar="NAME", help="stop a client's key working")
+    ap.add_argument("--fx-rate", nargs=3, action="append", default=[], metavar=("BASE", "QUOTE", "RATE"),
+                    help="record a rate, units of QUOTE per unit of BASE (repeatable)")
     args = ap.parse_args(argv)
 
     owner = db.database_url()
@@ -79,6 +82,9 @@ def main(argv: list[str] | None = None) -> int:
         for name, target in args.grant:
             ids = core.grant(conn, name, target)
             print(f"client {name}: may now use {target} ({len(ids)} account(s))")
+        for base, quote_ccy, rate in args.fx_rate:
+            fx.set_rate(conn, base, quote_ccy, rate)
+            print(f"rate {base}/{quote_ccy}: {rate}")
         for name in args.rotate:
             print(f"client {name}: new key {core.rotate_key(conn, name)}; the old one no longer works")
         for name in args.revoke:

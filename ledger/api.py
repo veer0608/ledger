@@ -33,7 +33,7 @@ from fastapi.responses import JSONResponse
 from psycopg_pool import ConnectionPool
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
-from . import core, db
+from . import core, db, fx
 
 # strict: 1.5, "100" and true are all rejected rather than coerced.
 Amount = Annotated[int, Field(strict=True, gt=0, le=core.MAX_AMOUNT)]
@@ -77,6 +77,22 @@ class HoldIn(BaseModel):
     amount: Amount
     expires_in_seconds: Annotated[int, Field(strict=True, ge=60, le=int(core.MAX_HOLD_TTL.total_seconds()))] = \
         int(core.DEFAULT_HOLD_TTL.total_seconds())
+
+
+class QuoteIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    from_currency: Annotated[str, Field(pattern=r"^[A-Z]{3}$")]
+    to_currency: Annotated[str, Field(pattern=r"^[A-Z]{3}$")]
+    sell_amount: Amount
+
+
+class FxTradeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    quote_id: int
+    from_account: int
+    to_account: int
 
 
 class CaptureIn(BaseModel):
@@ -227,6 +243,30 @@ def create_app(pool: ConnectionPool | None = None) -> FastAPI:
     def void_hold(hold_id: int, who: dict = Depends(client), c=Depends(conn)):
         own_hold(c, who, hold_id)
         return core.void(c, hold_id=hold_id)
+
+    @app.post("/fx/quotes", status_code=201)
+    def create_quote(body: QuoteIn, who: dict = Depends(client), c=Depends(conn)):
+        """Price an amount in another currency. The database sets the rate; the quote lives 60 seconds."""
+        return fx.quote(c, client=who["id"], from_currency=body.from_currency, to_currency=body.to_currency,
+                        sell_amount=body.sell_amount)
+
+    @app.post("/fx/trades", status_code=201)
+    def create_fx_trade(body: FxTradeIn, response: Response, idempotency_key: IdempotencyKey,
+                        who: dict = Depends(client), c=Depends(conn)):
+        usable(c, who, body.from_account)
+        result = fx.trade(c, client=who["id"], key=idempotency_key, quote_id=body.quote_id,
+                          from_account=body.from_account, to_account=body.to_account)
+        if result.replayed:
+            response.status_code = 200
+            response.headers["Idempotent-Replayed"] = "true"
+        return fx.get_trade(c, result.trade_id)
+
+    @app.get("/fx/trades/{trade_id}")
+    def get_fx_trade(trade_id: int, who: dict = Depends(client), c=Depends(conn)):
+        t = fx.get_trade(c, trade_id)
+        if t["client_id"] != who["id"] and not who["is_admin"]:
+            raise core.NotFound(f"trade {trade_id} not found")
+        return t
 
     @app.get("/health")
     def health(c=Depends(conn)):
