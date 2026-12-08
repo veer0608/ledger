@@ -28,6 +28,7 @@ from datetime import timedelta
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, Query, Request, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from psycopg_pool import ConnectionPool
@@ -130,9 +131,13 @@ def create_app(pool: ConnectionPool | None = None) -> FastAPI:
         with request.app.state.pool.connection() as c:
             yield c
 
-    def client(authorization: Annotated[str | None, Header()] = None, c=Depends(conn)) -> dict:
-        scheme, _, key = (authorization or "").partition(" ")
-        who = core.authenticate(c, key.strip()) if scheme.lower() == "bearer" else None
+    # A security scheme, not a plain header parameter: Swagger UI drops any
+    # parameter named Authorization, so /docs could never send the key. As a
+    # scheme it gets an Authorize button and the key goes on every call.
+    bearer = HTTPBearer(auto_error=False, description="An API key from `python -m ledger.migrate --client NAME`")
+
+    def client(creds: HTTPAuthorizationCredentials | None = Depends(bearer), c=Depends(conn)) -> dict:
+        who = core.authenticate(c, creds.credentials.strip()) if creds else None
         if who is None:
             raise core.Unauthorized("send Authorization: Bearer <key>; the key is missing, unknown or revoked")
         return who

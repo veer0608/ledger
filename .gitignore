@@ -6,3 +6,4 @@ demo/
 recon_report.csv
 .env
 .ledger-app-password
+.dev-api-key

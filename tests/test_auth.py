@@ -131,3 +131,14 @@ def test_ledger_wide_views_are_for_admins(world, api):
     ops = api("ops", admin=True)
     assert ops.get("/audit").json()["ok"] is True
     assert ops.get(f"/accounts/{world['a2']}").status_code == 200
+
+
+def test_the_docs_page_can_send_the_key(pool):
+    # Swagger UI drops a header parameter named Authorization, so /docs once
+    # sent every call without the key. It must be a security scheme instead.
+    with TestClient(create_app(pool)) as c:
+        spec = c.get("/openapi.json").json()
+    assert spec["components"]["securitySchemes"]["HTTPBearer"]["scheme"] == "bearer"
+    transfer = spec["paths"]["/transfers"]["post"]
+    assert {"HTTPBearer": []} in transfer["security"]
+    assert "authorization" not in {p["name"].lower() for p in transfer.get("parameters", [])}
