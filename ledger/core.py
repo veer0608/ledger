@@ -655,6 +655,18 @@ DEFAULT_HOLD_TTL = timedelta(days=7)
 MAX_HOLD_TTL = timedelta(days=30)
 
 
+def list_holds(conn, account_id: int, status: str | None = None, limit: int = 100) -> list[dict]:
+    """Holds on an account, as payer or payee, newest first."""
+    return _cur(conn).execute(
+        """SELECT id, client_id, account_id, payee_id, currency, amount, status, captured_amount,
+                  capture_transaction_id, expires_at, created_at, resolved_at,
+                  (status = 'pending' AND expires_at <= now()) AS lapsed
+           FROM holds
+           WHERE (account_id = %(a)s OR payee_id = %(a)s) AND (%(s)s::text IS NULL OR status = %(s)s)
+           ORDER BY id DESC LIMIT %(n)s""",
+        {"a": account_id, "s": status, "n": limit}).fetchall()
+
+
 def get_hold(conn, hold_id: int) -> dict:
     row = _cur(conn).execute(
         """SELECT id, client_id, idempotency_key, account_id, payee_id, currency, amount, status,

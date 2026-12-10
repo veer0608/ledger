@@ -265,6 +265,13 @@ def create_app(pool: ConnectionPool | None = None) -> FastAPI:
             response.headers["Idempotent-Replayed"] = "true"
         return core.get_hold(c, result.hold_id)
 
+    @app.get("/accounts/{account_id}/holds")
+    def list_holds(account_id: int, status: Annotated[str | None, Query(pattern="^(pending|captured|voided|expired)$")] = None,
+                   who: dict = Depends(client), c=Depends(conn)):
+        """Holds on an account the key may use, as payer or payee, newest first."""
+        usable(c, who, account_id)
+        return core.list_holds(c, account_id, status)
+
     @app.get("/holds/{hold_id}")
     def get_hold(hold_id: int, who: dict = Depends(client), c=Depends(conn)):
         return own_hold(c, who, hold_id)
@@ -331,6 +338,13 @@ def create_app(pool: ConnectionPool | None = None) -> FastAPI:
                 or core.can_use(c, who, d["payer_account"])):
             raise core.NotFound(f"dispute {dispute_id} not found")
         return d
+
+    @app.get("/transactions/{transaction_id}/dispute")
+    def get_transaction_dispute(transaction_id: int, who: dict = Depends(client), c=Depends(conn)):
+        """The dispute on a payment, or null if it has none. 404 if the key may not see the payment."""
+        get_transaction(transaction_id, who, c)
+        row = c.execute("SELECT id FROM disputes WHERE transaction_id = %s", (transaction_id,)).fetchone()
+        return None if row is None else disputes.get_dispute(c, row[0])
 
     @app.get("/health")
     def health(c=Depends(conn)):

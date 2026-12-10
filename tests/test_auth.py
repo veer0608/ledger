@@ -150,3 +150,13 @@ def test_a_client_lists_only_the_accounts_it_may_use(world, api):
     assert names(world["hooks"]) == {"bank:hdfc"}  # granted, not owned
     assert names(api("ops", admin=True)) == {"a1", "a2", "bank:hdfc"}
     assert world["shop1"].get("/me").json() == {"client_id": "shop-1", "is_admin": False}
+
+
+def test_an_accounts_holds_are_listed_to_whoever_may_use_it(world):
+    h = world["shop1"].post("/holds", headers={"Idempotency-Key": "h1"},
+                            json={"account": world["a1"], "payee": world["a2"], "amount": 200}).json()
+    mine = world["shop1"].get(f"/accounts/{world['a1']}/holds?status=pending").json()
+    assert [x["id"] for x in mine] == [h["id"]]
+    assert world["shop2"].get(f"/accounts/{world['a2']}/holds").json()[0]["id"] == h["id"]  # the payee sees it too
+    assert world["shop2"].get(f"/accounts/{world['a1']}/holds").status_code == 404
+    assert world["shop1"].get(f"/accounts/{world['a1']}/holds?status=bogus").status_code == 422

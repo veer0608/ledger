@@ -564,6 +564,39 @@ What a client may do:
 The core functions do not check ownership. Jobs, migrations and the demo
 are trusted callers; the API is where an outside request becomes one of them.
 
+### The web page
+
+`.venv\Scripts\uvicorn ledger.api:app`, then open `http://127.0.0.1:8000/` and
+sign in with an API key. One self-contained page, served by the API itself:
+no build step, no framework, nothing loaded from another site. It does what a
+person using a bank account expects:
+
+- **Accounts** with balances and what is available, per-currency totals, and
+  a tag on anything on hold.
+- **A statement** for each account, with search, a money in / money out
+  filter, a running balance, and **CSV download** of what is shown (a
+  description starting with `=`, `+`, `-` or `@` is quoted, so a spreadsheet
+  cannot run it as a formula).
+- **Send money** in three steps: choose (nobody is pre-selected as the
+  payee), **review** with the amount and what will be left, then confirm, and
+  a receipt. Each payment carries one idempotency key, so pressing Confirm
+  twice, or retrying after a dropped connection, cannot pay twice.
+- **Receipts** for every line: print them, **refund** a payment you made, and,
+  for admins, **dispute** one and decide the dispute later from the same
+  receipt.
+- **Convert** between currencies: a quote with a live 60-second countdown,
+  then convert or get a new one.
+- **Hold money** for someone (a hotel or fuel pre-authorisation), see pending
+  holds, then capture all or part of one or release it.
+- **Balance on a date**, marked final once the books are closed for that day.
+
+Money never passes through a float on the page: amounts are parsed from and
+printed to strings in minor units. The key lives in `sessionStorage`, so it
+is gone when the tab closes. Text from the ledger is inserted as text, never
+as HTML. A test checks the page loads nothing from elsewhere and never uses
+`innerHTML`. It works on a phone: narrow screens fold the date under each
+description.
+
 ### API
 
 `.venv\Scripts\uvicorn ledger.api:app`, then open `/docs`. Every route except `/health` needs `Authorization: Bearer <key>`; a missing, unknown or revoked key is a 401.
@@ -571,7 +604,11 @@ are trusted callers; the API is where an outside request becomes one of them.
 | Endpoint | |
 |---|---|
 | `POST /accounts` | create an account (never one that may go negative) |
+| `GET /me` | which client the key belongs to |
+| `GET /accounts` | every account the key may use, with balances |
 | `GET /accounts/{id}` | balance, held, available, and for a merchant with buffers, `unswept` |
+| `GET /accounts/{id}/holds?status=` | holds on the account, as payer or payee |
+| `GET /transactions/{id}/dispute` | the payment's dispute, or null |
 | `GET /accounts/{id}/statement` | entries with running balance |
 | `POST /transfers` | requires `Idempotency-Key`; each side is `from_account`/`to_account` (an id) or `from_group`/`to_group` (a shard group, or a merchant with receive buffers, which can only be paid into); 201 when new, 200 plus `Idempotent-Replayed: true` on a retry, 409 for a reused key or an already-posted `external_ref` |
 | `GET /groups/{name}` | a shard group's total balance |
@@ -672,7 +709,8 @@ ledger/jobs.py      scheduled jobs (hold expiry, buffer sweep, daily close)
 ledger/relay.py     delivers outbox events as signed webhooks
 ledger/fx.py        quotes and trades between currencies
 ledger/disputes.py  chargebacks: open into suspense, resolve once
+ledger/static/      the web page (one HTML file)
 ledger/bench.py     throughput: one hot account vs shards or buffers vs none
 ledger/demo.py      end-to-end run
-tests/              265 tests: core, holds, shard groups, receive buffers, currencies, disputes, closing the books, events and the relay, API keys and ownership, raw-SQL attacks as the app role, races, API, reconciliation
+tests/              270 tests: core, holds, shard groups, receive buffers, currencies, disputes, closing the books, events and the relay, API keys and ownership, raw-SQL attacks as the app role, races, API, reconciliation
 ```

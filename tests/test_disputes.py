@@ -204,3 +204,13 @@ def test_api_disputes_are_opened_and_resolved_by_admins(api, conn, sale):
     assert (lost.status_code, lost.json()["status"]) == (200, "lost")
     assert ops.post(f"/disputes/{did}/resolve", json={"outcome": "maybe"}).status_code == 422
     assert balance(conn, alice) == 1_000
+
+
+def test_api_a_payments_dispute_is_found_from_the_payment(api, conn, sale):
+    alice, shop = sale
+    p = pay(conn, "p1", alice, shop, 600)
+    ops = api("ops", admin=True)
+    assert ops.get(f"/transactions/{p}/dispute").json() is None
+    d = ops.post("/disputes", headers={"Idempotency-Key": "cb1"}, json={"transaction_id": p}).json()
+    assert ops.get(f"/transactions/{p}/dispute").json()["id"] == d["id"]
+    assert api("stranger").get(f"/transactions/{p}/dispute").status_code == 404

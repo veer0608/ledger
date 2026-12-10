@@ -7,13 +7,13 @@
 <style>
   :root {
     --bg: #f6f7f9; --panel: #ffffff; --ink: #17202a; --muted: #5d6b7a; --line: #e3e7ec;
-    --accent: #1f6feb; --accent-ink: #ffffff; --good: #127a3a; --bad: #b42318; --warn-bg: #fff6e5;
+    --accent: #1f6feb; --accent-ink: #ffffff; --good: #127a3a; --bad: #b42318; --warn: #9a6700;
     --radius: 10px; --shadow: 0 1px 2px rgba(16, 24, 40, .06), 0 1px 3px rgba(16, 24, 40, .08);
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #0f1419; --panel: #171d24; --ink: #e6edf3; --muted: #9aa7b4; --line: #2a333d;
-      --accent: #4c8dff; --good: #3fb96b; --bad: #f2706a; --warn-bg: #2b2412; --shadow: none;
+      --accent: #4c8dff; --good: #3fb96b; --bad: #f2706a; --warn: #e3b341; --shadow: none;
     }
   }
   * { box-sizing: border-box; }
@@ -23,21 +23,23 @@
            border-bottom: 1px solid var(--line); }
   header .brand { font-weight: 700; font-size: 18px; letter-spacing: .2px; }
   header .who { margin-left: auto; color: var(--muted); font-size: 14px; }
-  main { max-width: 980px; margin: 24px auto; padding: 0 16px; }
-  h1 { font-size: 22px; margin: 0 0 4px; }
+  main { max-width: 1000px; margin: 24px auto; padding: 0 16px 48px; }
+  h1 { font-size: 22px; margin: 0; }
   h2 { font-size: 16px; margin: 28px 0 10px; color: var(--muted); font-weight: 600; }
-  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
-           box-shadow: var(--shadow); }
-  .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); overflow-x: auto; }
+  .show-sm { display: none; }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .spacer { flex: 1; }
-  button, .button { font: inherit; border-radius: 8px; border: 1px solid var(--line); background: var(--panel);
+  button { font: inherit; border-radius: 8px; border: 1px solid var(--line); background: var(--panel);
            color: var(--ink); padding: 8px 14px; cursor: pointer; }
   button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+  button.danger { color: var(--bad); }
+  button.small { padding: 4px 10px; font-size: 13px; }
   button.link { border: none; background: none; color: var(--accent); padding: 0; }
-  button:disabled { opacity: .6; cursor: default; }
-  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button:disabled { opacity: .55; cursor: default; }
+  button:focus-visible, input:focus-visible, select:focus-visible, tr:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 11px 16px; border-bottom: 1px solid var(--line); }
+  th, td { text-align: left; padding: 11px 16px; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { font-size: 13px; color: var(--muted); font-weight: 600; }
   tr:last-child td { border-bottom: none; }
   td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -45,32 +47,51 @@
   tr.clickable:hover td { background: color-mix(in srgb, var(--accent) 6%, transparent); }
   .in { color: var(--good); } .out { color: var(--bad); }
   .tag { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line);
-         color: var(--muted); margin-left: 6px; }
+         color: var(--muted); margin-left: 6px; white-space: nowrap; }
+  .tag.warn { color: var(--warn); border-color: currentColor; }
   .muted { color: var(--muted); }
-  .big { font-size: 34px; font-weight: 700; font-variant-numeric: tabular-nums; margin: 6px 0 2px; }
-  .facts { display: flex; gap: 24px; flex-wrap: wrap; color: var(--muted); font-size: 14px; }
+  .small { font-size: 13px; }
+  .big { font-size: 34px; font-weight: 700; font-variant-numeric: tabular-nums; margin: 4px 0 2px; }
+  .facts { display: flex; gap: 22px; flex-wrap: wrap; color: var(--muted); font-size: 14px; }
   .facts b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
   .card { padding: 20px 22px; }
+  .toolbar { display: flex; gap: 10px; flex-wrap: wrap; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  .toolbar input, .toolbar select { width: auto; flex: 1 1 180px; }
+  .toolbar select { flex: 0 1 160px; }
   .empty { padding: 28px; text-align: center; color: var(--muted); }
   .notice { padding: 12px 16px; border-radius: 8px; margin: 12px 0; }
   .notice.error { background: color-mix(in srgb, var(--bad) 12%, transparent); color: var(--bad); }
   .notice.ok { background: color-mix(in srgb, var(--good) 12%, transparent); color: var(--good); }
-  .notice.warn { background: var(--warn-bg); }
+  .notice.info { background: color-mix(in srgb, var(--accent) 10%, transparent); }
   .signin { max-width: 440px; margin: 80px auto; padding: 28px; }
   label { display: block; font-size: 14px; font-weight: 600; margin: 14px 0 6px; }
-  .hint { font-size: 13px; color: var(--muted); font-weight: 400; margin-top: 4px; }
   input, select { width: 100%; font: inherit; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--line);
                   background: var(--bg); color: var(--ink); }
-  dialog { border: none; border-radius: 14px; padding: 0; width: min(480px, 94vw); background: var(--panel);
+  dialog { border: none; border-radius: 14px; padding: 0; width: min(500px, 94vw); background: var(--panel);
            color: var(--ink); box-shadow: 0 20px 50px rgba(0, 0, 0, .25); }
   dialog::backdrop { background: rgba(15, 20, 25, .45); }
-  dialog form { padding: 22px 24px; }
+  dialog .body { padding: 22px 24px; }
   dialog h3 { margin: 0 0 4px; font-size: 18px; }
-  .actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
+  .actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; flex-wrap: wrap; }
   .amount-wrap { position: relative; }
   .amount-wrap span { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); color: var(--muted); }
-  .amount-wrap input { padding-left: 30px; font-variant-numeric: tabular-nums; }
-  @media (max-width: 640px) { .hide-sm { display: none; } th, td { padding: 10px 10px; } }
+  .amount-wrap input { padding-left: 34px; font-variant-numeric: tabular-nums; }
+  .summary { border: 1px solid var(--line); border-radius: 10px; margin-top: 14px; }
+  .summary div { display: flex; justify-content: space-between; gap: 16px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  .summary div:last-child { border-bottom: none; }
+  .summary span:first-child { color: var(--muted); }
+  .summary span:last-child { text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .hero { text-align: center; padding: 8px 0 4px; }
+  .hero .big { margin: 0; }
+  .countdown { font-variant-numeric: tabular-nums; font-weight: 600; }
+  @media (max-width: 640px) { .hide-sm { display: none; } .show-sm { display: block; } th, td { padding: 10px; }
+    .big { font-size: 28px; } header { padding: 12px 16px; } }
+  @media print {
+    header, main { display: none !important; }
+    dialog { position: static; box-shadow: none; width: auto; }
+    dialog::backdrop { display: none; }
+    .actions { display: none; }
+  }
 </style>
 </head>
 <body>
@@ -80,15 +101,14 @@
   <button class="link" id="signout" hidden>Sign out</button>
 </header>
 <main id="app"></main>
-
-<dialog id="send-dialog"><form method="dialog" id="send-form"></form></dialog>
-<dialog id="open-dialog"><form method="dialog" id="open-form"></form></dialog>
+<dialog id="dlg" aria-labelledby="dlg-title"></dialog>
 
 <script>
 "use strict";
 // A page over the ledger's own API. Money stays in integer minor units (paise)
 // from the API to the screen and back: amounts are parsed and printed as
-// strings, never through a floating-point number.
+// strings, never through a floating-point number. Text from the ledger is only
+// ever inserted as text.
 
 const KEY = "ledger.key";             // sessionStorage: gone when the tab closes
 const EXPONENT = { JPY: 0, KWD: 3 };  // minor-unit digits; 2 for everything else
@@ -105,19 +125,25 @@ function h(tag, attrs, ...children) {
     else if (v === true) el.setAttribute(k, "");
     else if (v !== false && v != null) el.setAttribute(k, v);
   }
-  for (const c of children.flat()) if (c != null && c !== false) el.append(c instanceof Node ? c : String(c));
+  for (const c of children.flat(Infinity)) if (c != null && c !== false) el.append(c instanceof Node ? c : String(c));
   return el;
 }
+const app = document.getElementById("app");
+function show(...nodes) { app.replaceChildren(...nodes.flat(Infinity).filter((n) => n != null && n !== false)); }
+function notice(kind, text) { return h("div", { class: `notice ${kind}`, role: kind === "error" ? "alert" : "status" }, text); }
 
 const exp = (cur) => EXPONENT[cur] ?? 2;
-
-function money(minor, cur, { sign = false } = {}) {
-  const e = exp(cur), neg = minor < 0, abs = Math.abs(minor), unit = 10 ** e;
-  const whole = new Intl.NumberFormat(cur === "INR" ? "en-IN" : "en-US").format(Math.floor(abs / unit));
-  const frac = e ? "." + String(abs % unit).padStart(e, "0") : "";
-  const s = neg ? "−" : sign && minor > 0 ? "+" : "";
-  return `${s}${SYMBOL[cur] ?? cur + " "}${whole}${frac}`;
+function digits(minor, cur, group) {
+  const e = exp(cur), abs = Math.abs(minor), unit = 10 ** e;
+  const whole = Math.floor(abs / unit);
+  const w = group ? new Intl.NumberFormat(cur === "INR" ? "en-IN" : "en-US").format(whole) : String(whole);
+  return w + (e ? "." + String(abs % unit).padStart(e, "0") : "");
 }
+function money(minor, cur, { sign = false } = {}) {
+  const s = minor < 0 ? "−" : sign && minor > 0 ? "+" : "";
+  return `${s}${SYMBOL[cur] ?? cur + " "}${digits(minor, cur, true)}`;
+}
+const plain = (minor, cur) => (minor < 0 ? "-" : "") + digits(minor, cur, false);  // for CSV
 
 // "1,234.5" in INR -> 123450. Refuses anything that is not a plain positive amount.
 function parseAmount(text, cur) {
@@ -132,15 +158,24 @@ function parseAmount(text, cur) {
 
 const when = (iso) => new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 const newKey = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random());
+const acct = (id) => state.accounts.find((a) => a.id === Number(id));
+const nameOf = (id) => acct(id)?.name ?? `account #${id}`;
+const isMine = (clientId) => state.me.is_admin || clientId === state.me.client_id;
 
 const FRIENDLY = {
   insufficient_funds: "There is not enough money available in that account.",
-  currency_mismatch: "Both accounts must be in the same currency. Converting needs a quote first.",
-  not_found: "That account does not exist, or this key may not use it.",
+  currency_mismatch: "Both accounts must be in the same currency. Use Convert to change currency.",
+  not_found: "That does not exist, or this key may not use it.",
   receive_buffer: "That account only receives payments; it cannot send them.",
-  idempotency_conflict: "This form was already used for a different payment. Close it and start again.",
-  period_closed: "The books closed while this was being sent. Press Send again; it is safe.",
-  disputed: "That payment is disputed, so its outcome decides any refund.",
+  idempotency_conflict: "This form was already used for something different. Close it and start again.",
+  period_closed: "The books closed while this was being sent. Press it again; it is safe.",
+  disputed: "That payment is disputed, so the dispute's outcome decides any refund.",
+  already_reversed: "That payment has already been refunded.",
+  hold_closed: "That hold has already been captured, released or has expired.",
+  quote_used: "That quote was already used. Get a new one.",
+  quote_expired: "That quote has expired. Get a new one.",
+  dispute_conflict: "That payment cannot be disputed: it is already disputed or was refunded.",
+  forbidden: "Only an administrator can do that.",
 };
 
 async function api(method, path, body, idempotencyKey) {
@@ -157,40 +192,72 @@ async function api(method, path, body, idempotencyKey) {
   if (res.status === 401) { signOut("Your key was not accepted. Sign in again."); throw new Error("signed out"); }
   if (!res.ok) {
     const detail = Array.isArray(data.detail) ? data.detail.map((d) => d.msg).join("; ") : data.detail;
-    throw new Error(FRIENDLY[data.error] || detail || `Something went wrong (HTTP ${res.status}).`);
+    let msg = FRIENDLY[data.error] || detail || `Something went wrong (HTTP ${res.status}).`;
+    if (data.error === "bad_request" && /no rate/.test(detail || "")) msg = "No exchange rate is set for those currencies yet.";
+    throw new Error(msg);
   }
   return { data, replayed: res.headers.get("Idempotent-Replayed") === "true" };
 }
 
-function notice(kind, text) { return h("div", { class: `notice ${kind}`, role: kind === "error" ? "alert" : "status" }, text); }
-const app = document.getElementById("app");
-function show(...nodes) { app.replaceChildren(...nodes.flat().filter((n) => n != null && n !== false)); }
+// One dialog, refilled for each task.
+const dlg = document.getElementById("dlg");
+function openDialog(...content) {
+  clearInterval(dlg.timer);
+  dlg.replaceChildren(h("div", { class: "body" }, content));
+  if (!dlg.open) dlg.showModal();
+}
+function closeDialog() { if (dlg.open) dlg.close(); }
+dlg.addEventListener("close", () => { clearInterval(dlg.timer); dlg.replaceChildren(); });
+const title = (text, sub) => [h("h3", { id: "dlg-title" }, text), sub ? h("p", { class: "muted", style: "margin:0" }, sub) : null];
+const summary = (rows) => h("div", { class: "summary" }, rows.filter(Boolean).map(([k, v]) => h("div", {}, h("span", {}, k), h("span", {}, v))));
+function fail(where, e) { if (e.message !== "signed out") where.replaceChildren(notice("error", e.message)); }
+
+function amountInput(cur, id = "amount") {
+  const input = h("input", { id, inputmode: "decimal", autocomplete: "off", required: true,
+                             placeholder: exp(cur) ? "0." + "0".repeat(exp(cur)) : "0" });
+  return { input, field: h("div", { class: "amount-wrap" }, h("span", {}, SYMBOL[cur] ?? ""), input) };
+}
+
+// Who to pay: an account this key can see, or any account by number.
+function payeePicker(currency, exclude) {
+  const select = h("select", { id: "to", required: true },
+    h("option", { value: "", disabled: true, selected: true }, "Choose who to pay…"),
+    state.accounts.filter((a) => a.currency === currency && a.id !== exclude)
+      .map((a) => h("option", { value: a.id }, `${a.name} · #${a.id}`)),
+    h("option", { value: "other" }, "Someone else, by account number…"));
+  const other = h("input", { id: "to-other", type: "number", min: "1", step: "1", placeholder: "Account number", hidden: true });
+  select.addEventListener("change", () => { other.hidden = select.value !== "other"; if (!other.hidden) other.focus(); });
+  return { select, other, value() {
+    const v = select.value === "other" ? Number(other.value) : Number(select.value);
+    if (!Number.isInteger(v) || v <= 0) throw new Error("Choose who to pay.");
+    return v;
+  } };
+}
 
 // ---------------------------------------------------------------- sign in
 
 function signOut(message) {
   sessionStorage.removeItem(KEY);
   state.me = null;
+  closeDialog();
   document.getElementById("who").textContent = "";
   document.getElementById("signout").hidden = true;
   renderSignIn(message);
 }
 
 function renderSignIn(message) {
-  const input = h("input", { id: "key", type: "password", autocomplete: "off", spellcheck: "false", required: true,
-                             placeholder: "lk_..." });
+  const input = h("input", { id: "key", type: "password", autocomplete: "off", spellcheck: "false", required: true, placeholder: "lk_..." });
   const err = h("div");
-  const form = h("form", { class: "panel signin", onsubmit: async (ev) => {
+  show(h("form", { class: "panel signin", onsubmit: async (ev) => {
       ev.preventDefault();
       sessionStorage.setItem(KEY, input.value.trim());
-      try { await start(); } catch (e) { if (e.message !== "signed out") err.replaceChildren(notice("error", e.message)); }
+      try { await start(); } catch (e) { fail(err, e); }
     } },
     h("h1", {}, "Sign in"),
     h("p", { class: "muted" }, "Paste the API key you were given. It is kept only in this tab and forgotten when you close it."),
     message ? notice("error", message) : null, err,
     h("label", { for: "key" }, "API key"), input,
-    h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Sign in")));
-  show(form);
+    h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Sign in"))));
   input.focus();
 }
 
@@ -205,180 +272,475 @@ async function start() {
 
 async function loadAccounts() { state.accounts = (await api("GET", "/accounts")).data; }
 
-function accountLabel(a) { return `${a.name} · ${a.currency} · #${a.id}`; }
-
 async function renderAccounts(flash) {
   await loadAccounts();
   const mine = state.accounts.filter((a) => a.owner_client === state.me.client_id);
   const others = state.accounts.filter((a) => a.owner_client !== state.me.client_id);
+  const totals = {};
+  for (const a of mine) totals[a.currency] = (totals[a.currency] || 0) + a.balance;
   const table = (rows) => rows.length ? h("table", {},
-      h("thead", {}, h("tr", {}, h("th", {}, "Account"), h("th", { class: "num" }, "Balance"),
-                       h("th", { class: "num hide-sm" }, "Available"))),
+      h("thead", {}, h("tr", {}, h("th", {}, "Account"), h("th", { class: "num" }, "Balance"), h("th", { class: "num hide-sm" }, "Available"))),
       h("tbody", {}, rows.map((a) => h("tr", { class: "clickable", tabindex: "0",
           onclick: () => go(`#/account/${a.id}`), onkeydown: (e) => e.key === "Enter" && go(`#/account/${a.id}`) },
         h("td", {}, a.name, h("span", { class: "tag" }, a.currency),
           a.allow_negative ? h("span", { class: "tag", title: "A system account, allowed to go negative" }, "system") : null,
-          a.receives_for ? h("span", { class: "tag", title: "Takes payments for another account" }, "receives only") : null),
+          a.receives_for ? h("span", { class: "tag", title: "Takes payments for another account" }, "receives only") : null,
+          a.held ? h("span", { class: "tag warn", title: "Money reserved by a pending hold" }, `${money(a.held, a.currency)} on hold`) : null),
         h("td", { class: "num" }, money(a.balance, a.currency)),
         h("td", { class: "num hide-sm muted" }, money(a.available, a.currency))))))
-    : h("div", { class: "empty" }, "No accounts here yet.");
+    : h("div", { class: "empty" }, "No accounts here yet. Open one to get started.");
   show(
     h("div", { class: "row" }, h("h1", {}, "Accounts"), h("span", { class: "spacer" }),
       h("button", { onclick: openAccountDialog }, "Open account"),
       h("button", { class: "primary", onclick: () => sendDialog() }, "Send money")),
     flash || null,
+    Object.keys(totals).length ? h("div", { class: "facts", style: "margin-top:12px" },
+      Object.entries(totals).map(([cur, v]) => h("span", {}, `Total ${cur} `, h("b", {}, money(v, cur))))) : null,
     h("h2", {}, "Yours"), h("div", { class: "panel" }, table(mine)),
     others.length ? [h("h2", {}, state.me.is_admin ? "Everything else (admin view)" : "Shared with you"),
                      h("div", { class: "panel" }, table(others))] : null);
 }
 
-async function renderAccount(id, flash, limit = 50) {
+// ---------------------------------------------------------------- one account
+
+const view = { id: null, entries: [], limit: 50, q: "", kind: "all" };
+
+async function renderAccount(id, flash) {
+  if (view.id !== id) Object.assign(view, { id, limit: 50, q: "", kind: "all" });
   await loadAccounts();
-  const { data } = await api("GET", `/accounts/${id}/statement?limit=${limit}`);
+  const [{ data }, holds] = await Promise.all([
+    api("GET", `/accounts/${id}/statement?limit=${view.limit}`),
+    api("GET", `/accounts/${id}/holds?status=pending`).then((r) => r.data).catch(() => []),
+  ]);
   const a = data.account, cur = a.currency;
-  const rows = data.entries.map((e) => h("tr", {},
-    h("td", { class: "muted", style: "white-space:nowrap" }, when(e.created_at)),
-    h("td", {}, e.memo || h("span", { class: "muted" }, `transaction ${e.transaction_id}`)),
-    h("td", { class: `num ${e.amount > 0 ? "in" : "out"}` }, money(e.amount, cur, { sign: true })),
-    h("td", { class: "num hide-sm" }, money(e.balance_after, cur))));
-  const more = data.entries.length === limit && limit < 1000
-    ? h("div", { class: "empty" }, h("button", { onclick: () => renderAccount(id, null, Math.min(limit * 4, 1000)) },
-        "Show older entries")) : null;
+  view.entries = data.entries;
+  view.account = a;
+
+  const listBox = h("div");
+  const search = h("input", { type: "search", placeholder: "Search descriptions", value: view.q, "aria-label": "Search the statement",
+                              oninput: (e) => { view.q = e.target.value; drawStatement(listBox); } });
+  const kind = h("select", { "aria-label": "Which entries", onchange: (e) => { view.kind = e.target.value; drawStatement(listBox); } },
+    [["all", "Everything"], ["in", "Money in"], ["out", "Money out"]].map(([v, t]) => h("option", { value: v, selected: view.kind === v }, t)));
+  drawStatement(listBox);
+
+  const canSend = !a.receives_for;
   show(
     h("button", { class: "link", onclick: () => go("#/") }, "← All accounts"),
     flash || null,
     h("div", { class: "panel card", style: "margin-top:12px" },
-      h("div", { class: "row" }, h("div", {}, h("div", { class: "muted" }, `${a.name} · #${a.id}`),
-                                   h("div", { class: "big" }, money(a.balance, cur))),
+      h("div", { class: "row", style: "align-items:flex-start" },
+        h("div", {}, h("div", { class: "muted" }, `${a.name} · #${a.id}`), h("div", { class: "big" }, money(a.balance, cur))),
         h("span", { class: "spacer" }),
-        a.receives_for ? null : h("button", { class: "primary", onclick: () => sendDialog(a.id) }, "Send from here")),
+        h("div", { class: "row" },
+          canSend ? h("button", { class: "primary", onclick: () => sendDialog(a.id) }, "Send") : null,
+          canSend ? h("button", { onclick: () => convertDialog(a.id) }, "Convert") : null,
+          canSend ? h("button", { onclick: () => holdDialog(a.id) }, "Hold money") : null,
+          h("button", { onclick: () => balanceOnDialog(a) }, "Balance on a date"))),
       h("div", { class: "facts" },
         h("span", {}, "Available ", h("b", {}, money(a.available, cur))),
         a.held ? h("span", {}, "On hold ", h("b", {}, money(a.held, cur))) : null,
         a.unswept ? h("span", { title: "Payments received but not yet swept in" }, "Arriving ", h("b", {}, money(a.unswept, cur))) : null,
         h("span", {}, a.currency))),
+    holds.length ? [h("h2", {}, "Pending holds"), h("div", { class: "panel" }, h("table", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Hold"), h("th", { class: "hide-sm" }, "Expires"), h("th", { class: "num" }, "Amount"), h("th", {}))),
+      h("tbody", {}, holds.map((x) => holdRow(x, a)))))] : null,
     h("h2", {}, "Statement"),
-    h("div", { class: "panel" }, rows.length ? h("table", {},
-        h("thead", {}, h("tr", {}, h("th", {}, "When"), h("th", {}, "Description"), h("th", { class: "num" }, "Amount"),
-                                h("th", { class: "num hide-sm" }, "Balance"))),
-        h("tbody", {}, rows)) : h("div", { class: "empty" }, "Nothing has moved in this account yet."), more));
+    h("div", { class: "panel" },
+      h("div", { class: "toolbar" }, search, kind,
+        h("button", { onclick: () => downloadCsv(a), title: "Download the entries shown as a spreadsheet file" }, "Download CSV")),
+      listBox));
+}
+
+function drawStatement(box) {
+  const cur = view.account.currency, q = view.q.trim().toLowerCase();
+  const rows = view.entries.filter((e) =>
+    (view.kind === "all" || (view.kind === "in" ? e.amount > 0 : e.amount < 0)) &&
+    (!q || (e.memo || "").toLowerCase().includes(q)));
+  const more = view.entries.length === view.limit && view.limit < 1000
+    ? h("div", { class: "empty" }, h("button", { onclick: () => { view.limit = Math.min(view.limit * 4, 1000); renderAccount(view.id); } },
+        "Show older entries")) : null;
+  box.replaceChildren(...[rows.length ? h("table", {},
+      h("thead", {}, h("tr", {}, h("th", { class: "hide-sm" }, "When"), h("th", {}, "Description"), h("th", { class: "num" }, "Amount"),
+                                  h("th", { class: "num hide-sm" }, "Balance"))),
+      h("tbody", {}, rows.map((e) => h("tr", { class: "clickable", tabindex: "0", title: "See the receipt",
+          onclick: () => receiptDialog(e.transaction_id), onkeydown: (k) => k.key === "Enter" && receiptDialog(e.transaction_id) },
+        h("td", { class: "muted hide-sm", style: "white-space:nowrap" }, when(e.created_at)),
+        h("td", {}, e.memo || h("span", { class: "muted" }, `transaction ${e.transaction_id}`),
+          h("div", { class: "small muted show-sm" }, when(e.created_at))),
+        h("td", { class: `num ${e.amount > 0 ? "in" : "out"}` }, money(e.amount, cur, { sign: true })),
+        h("td", { class: "num hide-sm" }, money(e.balance_after, cur))))))
+    : h("div", { class: "empty" }, view.entries.length ? "Nothing matches that search." : "Nothing has moved in this account yet."),
+    more].filter(Boolean));
+}
+
+// A cell starting with = + - @ is run as a formula by spreadsheet programs; a quote stops that.
+const csvCell = (v) => { let s = String(v ?? ""); if (/^[=+\-@]/.test(s)) s = "'" + s; return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+function downloadCsv(a) {
+  const q = view.q.trim().toLowerCase();
+  const rows = view.entries.filter((e) => (view.kind === "all" || (view.kind === "in" ? e.amount > 0 : e.amount < 0)) &&
+                                           (!q || (e.memo || "").toLowerCase().includes(q)));
+  const lines = [["when", "description", `amount_${a.currency}`, `balance_${a.currency}`, "transaction_id"].join(",")];
+  for (const e of [...rows].reverse())
+    lines.push([e.created_at, csvCell(e.memo), plain(e.amount, a.currency), plain(e.balance_after, a.currency), e.transaction_id].join(","));
+  const link = h("a", { href: URL.createObjectURL(new Blob([lines.join("\n") + "\n"], { type: "text/csv" })),
+                        download: `${a.name.replace(/[^\w.-]+/g, "_")}-statement.csv` });
+  document.body.append(link); link.click(); link.remove();
 }
 
 // ---------------------------------------------------------------- send money
 
 function sendDialog(fromId) {
-  const dialog = document.getElementById("send-dialog"), form = document.getElementById("send-form");
-  const key = newKey();  // one per opening of the form: pressing Send twice cannot pay twice
   const spendable = state.accounts.filter((a) => !a.receives_for);
-  if (!spendable.length) { alert("There is no account to send from yet."); return; }
-  const from = h("select", { id: "from", required: true },
-    spendable.map((a) => h("option", { value: a.id, selected: String(a.id) === String(fromId) },
-      `${accountLabel(a)} · ${money(a.available, a.currency)} available`)));
-  const to = h("select", { id: "to", required: true });
-  const other = h("input", { id: "other", type: "number", min: "1", step: "1", placeholder: "Account number", hidden: true });
-  const amount = h("input", { id: "amount", inputmode: "decimal", autocomplete: "off", required: true, placeholder: "0.00" });
-  const symbol = h("span", {});
-  const memo = h("input", { id: "memo", maxlength: "500", placeholder: "What is it for? (optional)" });
+  if (!spendable.length) return openDialog(title("Send money"), notice("info", "Open an account first."),
+    h("div", { class: "actions" }, h("button", { onclick: closeDialog }, "Close")));
+  const key = newKey();  // one per payment: pressing Confirm twice cannot pay twice
+  const from = h("select", { id: "from" }, spendable.map((a) => h("option", { value: a.id, selected: a.id === fromId },
+    `${a.name} · ${money(a.available, a.currency)} available`)));
   const status = h("div");
-  const submit = h("button", { class: "primary", type: "submit" }, "Send");
+  let payee, amt, memo;
 
-  const current = () => state.accounts.find((a) => String(a.id) === from.value);
-  function refreshTo() {
-    const src = current(), keep = to.value;
-    to.replaceChildren(
-      ...state.accounts.filter((a) => a.id !== src.id && a.currency === src.currency)
-        .map((a) => h("option", { value: a.id }, accountLabel(a))),
-      h("option", { value: "other" }, "Another account, by number…"));
-    if ([...to.options].some((o) => o.value === keep)) to.value = keep;
-    other.hidden = to.value !== "other";
-    symbol.textContent = SYMBOL[src.currency] ?? "";
-    amount.placeholder = exp(src.currency) ? "0." + "0".repeat(exp(src.currency)) : "0";
+  function step1() {
+    const src = acct(from.value);
+    payee = payeePicker(src.currency, src.id);
+    amt = amountInput(src.currency);
+    memo = memo || h("input", { id: "memo", maxlength: "500", placeholder: "What is it for? (optional)" });
+    from.onchange = step1;
+    openDialog(title("Send money", "To anyone with an account here, in the same currency."),
+      h("form", { onsubmit: (ev) => { ev.preventDefault(); review(); } },
+        h("label", { for: "from" }, "From"), from,
+        h("label", { for: "to" }, "To"), payee.select, payee.other,
+        h("label", { for: "amount" }, "Amount"), amt.field,
+        h("label", { for: "memo" }, "Note"), memo, status,
+        h("div", { class: "actions" }, h("button", { type: "button", onclick: closeDialog }, "Cancel"),
+          h("button", { class: "primary", type: "submit" }, "Review"))));
+    amt.input.focus();
   }
-  from.addEventListener("change", refreshTo);
-  to.addEventListener("change", () => { other.hidden = to.value !== "other"; if (!other.hidden) other.focus(); });
 
-  form.onsubmit = async (ev) => {
-    ev.preventDefault();
-    const src = current();
-    let minor;
-    try { minor = parseAmount(amount.value, src.currency); }
-    catch (e) { status.replaceChildren(notice("error", e.message)); amount.focus(); return; }
-    const target = to.value === "other" ? Number(other.value) : Number(to.value);
-    if (!Number.isInteger(target) || target <= 0) { status.replaceChildren(notice("error", "Choose who to send it to.")); return; }
-    submit.disabled = true; submit.textContent = "Sending…";
-    try {
-      const { data, replayed } = await api("POST", "/transfers",
-        { from_account: src.id, to_account: target, amount: minor, memo: memo.value.trim() || null }, key);
-      dialog.close();
-      const msg = replayed
-        ? `This payment had already gone through (transaction ${data.id}). Nothing was sent twice.`
-        : `Sent ${money(minor, src.currency)} from ${src.name} to account #${target}. Transaction ${data.id}.`;
-      await renderAccount(src.id, notice("ok", msg));
-      history.replaceState(null, "", `#/account/${src.id}`);
-    } catch (e) {
-      if (e.message !== "signed out") status.replaceChildren(notice("error", e.message));
-    } finally { submit.disabled = false; submit.textContent = "Send"; }
-  };
+  function review() {
+    const src = acct(from.value);
+    let minor, to;
+    try { to = payee.value(); minor = parseAmount(amt.input.value, src.currency); } catch (e) { return fail(status, e); }
+    if (minor > src.available && !src.allow_negative)
+      return fail(status, new Error(`${src.name} has only ${money(src.available, src.currency)} available.`));
+    const confirm = h("button", { class: "primary" }, `Send ${money(minor, src.currency)}`);
+    const err = h("div");
+    confirm.onclick = async () => {
+      confirm.disabled = true; confirm.textContent = "Sending…";
+      try {
+        const { data, replayed } = await api("POST", "/transfers",
+          { from_account: src.id, to_account: to, amount: minor, memo: memo.value.trim() || null }, key);
+        done(data, replayed);
+      } catch (e) { fail(err, e); confirm.disabled = false; confirm.textContent = `Send ${money(minor, src.currency)}`; }
+    };
+    openDialog(title("Check before you send", "Payments cannot be edited afterwards; a mistake is fixed with a refund."),
+      h("div", { class: "hero" }, h("div", { class: "big" }, money(minor, src.currency))),
+      summary([["From", `${src.name} · #${src.id}`], ["To", `${nameOf(to)} · #${to}`],
+               memo.value.trim() ? ["Note", memo.value.trim()] : null,
+               ["Left afterwards", money(src.available - minor, src.currency)]]),
+      err,
+      h("div", { class: "actions" }, h("button", { onclick: step1 }, "Back"), confirm));
+    confirm.focus();
+  }
 
-  form.replaceChildren(
-    h("h3", {}, "Send money"),
-    h("p", { class: "muted", style: "margin:0" }, "Moves money between two accounts in the same currency."),
-    h("label", { for: "from" }, "From"), from,
-    h("label", { for: "to" }, "To"), to, other,
-    h("label", { for: "amount" }, "Amount"), h("div", { class: "amount-wrap" }, symbol, amount),
-    h("label", { for: "memo" }, "Note"), memo,
-    status,
+  function done(txn, replayed) {
+    const src = acct(from.value);
+    openDialog(title(replayed ? "Already sent" : "Sent"),
+      notice(replayed ? "info" : "ok", replayed
+        ? "This payment had already gone through, so nothing was sent twice."
+        : "The money has moved."),
+      receiptSummary(txn),
+      h("div", { class: "actions" },
+        h("button", { onclick: () => receiptDialog(txn.id) }, "View receipt"),
+        h("button", { class: "primary", onclick: () => { closeDialog(); go(`#/account/${src.id}`); } }, "Done")));
+    renderCurrent();
+  }
+  step1();
+}
+
+// ---------------------------------------------------------------- receipts
+
+function receiptSummary(t) {
+  const out = t.entries.filter((e) => e.amount < 0), inn = t.entries.filter((e) => e.amount > 0);
+  const total = inn.reduce((s, e) => s + e.amount, 0);
+  return summary([
+    ["Amount", money(total, t.currency)],
+    ["From", out.map((e) => `${nameOf(e.account_id)} · #${e.account_id}`).join(", ")],
+    ["To", inn.map((e) => `${nameOf(e.account_id)} · #${e.account_id}`).join(", ")],
+    t.memo ? ["Description", t.memo] : null,
+    ["When", when(t.created_at)],
+    ["Transaction", `#${t.id}`],
+    t.reverses_id ? ["Refund of", `#${t.reverses_id}`] : null,
+    ["Made by", t.client_id],
+  ]);
+}
+
+async function receiptDialog(id) {
+  let t;
+  try { t = (await api("GET", `/transactions/${id}`)).data; }
+  catch (e) { return openDialog(title("Receipt"), notice("error", e.message), h("div", { class: "actions" }, h("button", { onclick: closeDialog }, "Close"))); }
+  const err = h("div");
+  const dispute = t.reverses_id ? null : await api("GET", `/transactions/${id}/dispute`).then((r) => r.data).catch(() => null);
+  const refundable = !t.reverses_id && !dispute && isMine(t.client_id);
+  const disputable = state.me.is_admin && !t.reverses_id && !dispute && t.entries.length === 2;
+  const decidable = state.me.is_admin && dispute?.status === "open";
+  const outcome = { open: "open, money held in suspense", won: "decided: the receiver kept it", lost: "decided: the payer was refunded" };
+  openDialog(title(t.reverses_id ? "Refund receipt" : "Receipt"), receiptSummary(t),
+    dispute ? summary([[`Dispute #${dispute.id}`, outcome[dispute.status]], dispute.reason ? ["Reason", dispute.reason] : null]) : null,
+    err,
     h("div", { class: "actions" },
-      h("button", { type: "button", onclick: () => dialog.close() }, "Cancel"), submit));
-  refreshTo();
-  dialog.showModal();
-  amount.focus();
+      decidable ? h("button", { onclick: () => resolveDialog(dispute) }, "Decide dispute") : null,
+      disputable ? h("button", { onclick: () => disputeDialog(t) }, "Dispute") : null,
+      refundable ? h("button", { class: "danger", onclick: () => refundDialog(t) }, "Refund") : null,
+      h("button", { onclick: () => window.print() }, "Print"),
+      h("button", { class: "primary", onclick: closeDialog }, "Close")));
+}
+
+function refundDialog(t) {
+  const key = newKey(), err = h("div");
+  const total = t.entries.filter((e) => e.amount > 0).reduce((s, e) => s + e.amount, 0);
+  const go_ = h("button", { class: "primary" }, `Refund ${money(total, t.currency)}`);
+  go_.onclick = async () => {
+    go_.disabled = true;
+    try {
+      const { data } = await api("POST", `/transactions/${t.id}/reverse`, null, key);
+      openDialog(title("Refunded"), notice("ok", "The payment has been sent back."), receiptSummary(data),
+        h("div", { class: "actions" }, h("button", { class: "primary", onclick: closeDialog }, "Done")));
+      renderCurrent();
+    } catch (e) { fail(err, e); go_.disabled = false; }
+  };
+  openDialog(title("Refund this payment?", "A refund is a new payment in the other direction. The original stays on record."),
+    receiptSummary(t), err, h("div", { class: "actions" }, h("button", { onclick: () => receiptDialog(t.id) }, "Back"), go_));
+}
+
+function disputeDialog(t) {
+  const key = newKey(), err = h("div");
+  const reason = h("input", { id: "reason", maxlength: "200", placeholder: "e.g. goods never arrived" });
+  const go_ = h("button", { class: "primary", type: "submit" }, "Open dispute");
+  openDialog(title("Dispute this payment", "The amount moves out of the receiver's account and waits until the dispute is decided."),
+    receiptSummary(t),
+    h("form", { onsubmit: async (ev) => {
+        ev.preventDefault(); go_.disabled = true;
+        try {
+          const { data } = await api("POST", "/disputes", { transaction_id: t.id, reason: reason.value.trim() || null }, key);
+          resolveDialog(data);
+          renderCurrent();
+        } catch (e) { fail(err, e); go_.disabled = false; }
+      } },
+      h("label", { for: "reason" }, "Reason"), reason, err,
+      h("div", { class: "actions" }, h("button", { type: "button", onclick: () => receiptDialog(t.id) }, "Back"), go_)));
+  reason.focus();
+}
+
+function resolveDialog(d) {
+  const err = h("div");
+  const decide = (outcome) => async () => {
+    try { const { data } = await api("POST", `/disputes/${d.id}/resolve`, { outcome });
+          openDialog(title(`Dispute ${outcome === "lost" ? "upheld" : "rejected"}`),
+            notice("ok", outcome === "lost" ? `${money(data.amount, data.currency)} went back to ${nameOf(data.payer_account)}.`
+                                            : `${money(data.amount, data.currency)} went back to ${nameOf(data.merchant_account)}.`),
+            h("div", { class: "actions" }, h("button", { class: "primary", onclick: closeDialog }, "Done")));
+          renderCurrent();
+    } catch (e) { fail(err, e); }
+  };
+  openDialog(title(`Dispute #${d.id} is open`, "The money is held in suspense. Decide it now, or later from the payment's receipt."),
+    summary([["Amount", money(d.amount, d.currency)], ["Payer", nameOf(d.payer_account)], ["Receiver", nameOf(d.merchant_account)],
+             d.reason ? ["Reason", d.reason] : null]), err,
+    h("div", { class: "actions" },
+      h("button", { onclick: closeDialog }, "Decide later"),
+      h("button", { onclick: decide("won") }, "Receiver keeps it"),
+      h("button", { class: "primary", onclick: decide("lost") }, "Refund the payer")));
+}
+
+// ---------------------------------------------------------------- convert currency
+
+function convertDialog(fromId) {
+  const src = acct(fromId);
+  const targets = state.accounts.filter((a) => a.currency !== src.currency && !a.receives_for && !a.allow_negative);
+  if (!targets.length) return openDialog(title("Convert currency"),
+    notice("info", "Open an account in another currency first, then convert into it."),
+    h("div", { class: "actions" }, h("button", { onclick: closeDialog }, "Close")));
+  const to = h("select", { id: "to" }, targets.map((a) => h("option", { value: a.id }, `${a.name} · ${a.currency}`)));
+  const amt = amountInput(src.currency);
+  const status = h("div");
+  openDialog(title("Convert currency", `From ${src.name} (${money(src.available, src.currency)} available).`),
+    h("form", { onsubmit: async (ev) => {
+        ev.preventDefault();
+        let minor;
+        try { minor = parseAmount(amt.input.value, src.currency); } catch (e) { return fail(status, e); }
+        const target = acct(to.value);
+        try {
+          const { data: q } = await api("POST", "/fx/quotes", { from_currency: src.currency, to_currency: target.currency, sell_amount: minor });
+          quoteDialog(src, target, q);
+        } catch (e) { fail(status, e); }
+      } },
+      h("label", { for: "to" }, "Into"), to,
+      h("label", { for: "amount" }, `Amount to convert (${src.currency})`), amt.field, status,
+      h("div", { class: "actions" }, h("button", { type: "button", onclick: closeDialog }, "Cancel"),
+        h("button", { class: "primary", type: "submit" }, "Get a quote"))));
+  amt.input.focus();
+}
+
+function quoteDialog(src, target, q) {
+  const key = newKey(), err = h("div");
+  const clock = h("span", { class: "countdown" });
+  const confirm = h("button", { class: "primary" }, "Convert now");
+  const again = h("button", { onclick: () => convertDialog(src.id) }, "New quote");
+  const tick = () => {
+    const left = Math.max(0, Math.round((new Date(q.expires_at) - Date.now()) / 1000));
+    clock.textContent = left ? `${left}s` : "expired";
+    if (!left) { clearInterval(dlg.timer); confirm.disabled = true; err.replaceChildren(notice("info", "This quote has expired. Get a new one.")); }
+  };
+  confirm.onclick = async () => {
+    confirm.disabled = true;
+    try {
+      const { data } = await api("POST", "/fx/trades", { quote_id: q.id, from_account: src.id, to_account: target.id }, key);
+      clearInterval(dlg.timer);
+      openDialog(title("Converted"), notice("ok", `${money(q.sell_amount, q.from_currency)} became ${money(q.buy_amount, q.to_currency)}.`),
+        summary([["From", src.name], ["Into", target.name], ["Rate", `1 ${q.from_currency} = ${Number(q.rate)} ${q.to_currency}`],
+                 ["Trade", `#${data.id}`]]),
+        h("div", { class: "actions" }, h("button", { class: "primary", onclick: closeDialog }, "Done")));
+      renderCurrent();
+    } catch (e) { fail(err, e); confirm.disabled = false; }
+  };
+  openDialog(title("Your quote", "The rate is fixed while the timer runs."),
+    h("div", { class: "hero" }, h("div", { class: "muted" }, "You get"), h("div", { class: "big" }, money(q.buy_amount, q.to_currency))),
+    summary([["You pay", money(q.sell_amount, q.from_currency)], ["Rate", `1 ${q.from_currency} = ${Number(q.rate)} ${q.to_currency}`],
+             ["From", src.name], ["Into", target.name], ["Valid for", clock]]),
+    err, h("div", { class: "actions" }, h("button", { onclick: closeDialog }, "Cancel"), again, confirm));
+  tick();
+  dlg.timer = setInterval(tick, 1000);
+  confirm.focus();
+}
+
+// ---------------------------------------------------------------- holds
+
+function holdDialog(fromId) {
+  const src = acct(fromId), key = newKey(), status = h("div");
+  const payee = payeePicker(src.currency, src.id);
+  const amt = amountInput(src.currency);
+  const expiry = h("select", { id: "expiry" },
+    [["3600", "1 hour"], ["86400", "1 day"], ["604800", "7 days"], ["2592000", "30 days"]].map(([v, t]) => h("option", { value: v, selected: v === "604800" }, t)));
+  openDialog(title("Hold money", "Reserve an amount for someone, like a hotel or fuel pre-authorisation. Nothing moves until it is captured."),
+    h("form", { onsubmit: async (ev) => {
+        ev.preventDefault();
+        let to, minor;
+        try { to = payee.value(); minor = parseAmount(amt.input.value, src.currency); } catch (e) { return fail(status, e); }
+        try {
+          await api("POST", "/holds", { account: src.id, payee: to, amount: minor, expires_in_seconds: Number(expiry.value) }, key);
+          closeDialog();
+          renderAccount(src.id, notice("ok", `${money(minor, src.currency)} is now on hold for ${nameOf(to)}.`));
+        } catch (e) { fail(status, e); }
+      } },
+      h("label", { for: "to" }, "For"), payee.select, payee.other,
+      h("label", { for: "amount" }, "Amount"), amt.field,
+      h("label", { for: "expiry" }, "Release automatically after"), expiry, status,
+      h("div", { class: "actions" }, h("button", { type: "button", onclick: closeDialog }, "Cancel"),
+        h("button", { class: "primary", type: "submit" }, "Place hold"))));
+  amt.input.focus();
+}
+
+function holdRow(x, a) {
+  const outgoing = x.account_id === a.id;
+  const party = outgoing ? `for ${nameOf(x.payee_id)}` : `from ${nameOf(x.account_id)}`;
+  const mine = isMine(x.client_id);
+  return h("tr", {},
+    h("td", {}, `Hold #${x.id} `, h("span", { class: "muted" }, party),
+      x.lapsed ? h("span", { class: "tag warn" }, "expired, releasing") : null,
+      outgoing ? null : h("span", { class: "tag" }, "incoming")),
+    h("td", { class: "muted hide-sm" }, when(x.expires_at)),
+    h("td", { class: "num" }, money(x.amount, x.currency)),
+    h("td", { class: "num" }, mine && !x.lapsed ? [
+      h("button", { class: "small", onclick: () => captureDialog(x, a) }, "Capture"), " ",
+      h("button", { class: "small danger", onclick: () => releaseHold(x, a) }, "Release")] : null));
+}
+
+function captureDialog(x, a) {
+  const key = newKey(), status = h("div");
+  const amt = amountInput(x.currency);
+  amt.input.value = digits(x.amount, x.currency, false);
+  openDialog(title(`Capture hold #${x.id}`, `Up to ${money(x.amount, x.currency)}. Anything less is released back.`),
+    h("form", { onsubmit: async (ev) => {
+        ev.preventDefault();
+        let minor;
+        try { minor = parseAmount(amt.input.value, x.currency); } catch (e) { return fail(status, e); }
+        if (minor > x.amount) return fail(status, new Error(`You can capture at most ${money(x.amount, x.currency)}.`));
+        try {
+          await api("POST", `/holds/${x.id}/capture`, { amount: minor }, key);
+          closeDialog();
+          const back = x.amount - minor;
+          renderAccount(a.id, notice("ok", `Captured ${money(minor, x.currency)} for ${nameOf(x.payee_id)}` +
+            (back ? `; ${money(back, x.currency)} released back.` : ".")));
+        } catch (e) { fail(status, e); }
+      } },
+      h("label", { for: "amount" }, "Amount to take"), amt.field, status,
+      h("div", { class: "actions" }, h("button", { type: "button", onclick: closeDialog }, "Cancel"),
+        h("button", { class: "primary", type: "submit" }, "Capture"))));
+  amt.input.select();
+}
+
+async function releaseHold(x, a) {
+  if (!confirm(`Release hold #${x.id}? ${money(x.amount, x.currency)} becomes available again and nothing is paid.`)) return;
+  try { await api("POST", `/holds/${x.id}/void`); renderAccount(a.id, notice("ok", `Hold #${x.id} released.`)); }
+  catch (e) { renderAccount(a.id, notice("error", e.message)); }
+}
+
+// ---------------------------------------------------------------- balance on a date
+
+function balanceOnDialog(a) {
+  const date = h("input", { id: "on", type: "date", required: true, max: new Date().toISOString().slice(0, 10) });
+  const out = h("div");
+  openDialog(title("Balance on a date", "What this account held at the end of that day."),
+    h("form", { onsubmit: async (ev) => {
+        ev.preventDefault();
+        const [y, m, d] = date.value.split("-").map(Number);
+        const at = new Date(y, m - 1, d, 23, 59, 59).toISOString();
+        try {
+          const { data } = await api("GET", `/accounts/${a.id}/balance?at=${encodeURIComponent(at)}`);
+          out.replaceChildren(h("div", { class: "hero" },
+              h("div", { class: "muted" }, `End of ${new Date(y, m - 1, d).toLocaleDateString(undefined, { dateStyle: "long" })}`),
+              h("div", { class: "big" }, money(data.balance, a.currency))),
+            notice("info", data.final ? "Final: the books are closed for that day, so this cannot change."
+                                      : "Not final yet: the books are not closed for that day."));
+        } catch (e) { fail(out, e); }
+      } },
+      h("label", { for: "on" }, "Date"), date, out,
+      h("div", { class: "actions" }, h("button", { type: "button", onclick: closeDialog }, "Close"),
+        h("button", { class: "primary", type: "submit" }, "Show balance"))));
+  date.focus();
 }
 
 // ---------------------------------------------------------------- open account
 
 function openAccountDialog() {
-  const dialog = document.getElementById("open-dialog"), form = document.getElementById("open-form");
   const name = h("input", { id: "name", required: true, maxlength: "200", placeholder: "e.g. savings" });
   const cur = h("select", { id: "currency" }, ["INR", "USD", "EUR", "GBP", "SGD", "AED", "JPY"].map((c) => h("option", {}, c)));
   const status = h("div");
-  form.onsubmit = async (ev) => {
-    ev.preventDefault();
-    try {
-      const { data } = await api("POST", "/accounts", { name: name.value.trim(), currency: cur.value });
-      dialog.close();
-      go(`#/account/${data.id}`);
-    } catch (e) {
-      if (e.message !== "signed out") status.replaceChildren(notice("error",
-        /already exists/.test(e.message) ? "An account with that name already exists. Pick another name." : e.message));
-    }
-  };
-  form.replaceChildren(
-    h("h3", {}, "Open an account"),
-    h("p", { class: "muted", style: "margin:0" }, "It starts at zero and belongs to you."),
-    h("label", { for: "name" }, "Name"), name,
-    h("label", { for: "currency" }, "Currency"), cur,
-    status,
-    h("div", { class: "actions" },
-      h("button", { type: "button", onclick: () => dialog.close() }, "Cancel"),
-      h("button", { class: "primary", type: "submit" }, "Open account")));
-  dialog.showModal();
+  openDialog(title("Open an account", "It starts at zero and belongs to you."),
+    h("form", { onsubmit: async (ev) => {
+        ev.preventDefault();
+        try {
+          const { data } = await api("POST", "/accounts", { name: name.value.trim(), currency: cur.value });
+          closeDialog();
+          go(`#/account/${data.id}`);
+        } catch (e) { fail(status, /already exists/.test(e.message) ? new Error("An account with that name already exists. Pick another name.") : e); }
+      } },
+      h("label", { for: "name" }, "Name"), name,
+      h("label", { for: "currency" }, "Currency"), cur, status,
+      h("div", { class: "actions" }, h("button", { type: "button", onclick: closeDialog }, "Cancel"),
+        h("button", { class: "primary", type: "submit" }, "Open account"))));
   name.focus();
 }
 
 // ---------------------------------------------------------------- routing
 
 function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
+function renderCurrent() { const m = location.hash.match(/^#\/account\/(\d+)$/); return m ? renderAccount(Number(m[1])) : renderAccounts(); }
 
 async function route() {
   if (!state.me) return;
-  const m = location.hash.match(/^#\/account\/(\d+)$/);
-  try {
-    if (m) await renderAccount(Number(m[1]));
-    else await renderAccounts();
-  } catch (e) {
-    if (e.message !== "signed out") show(h("button", { class: "link", onclick: () => go("#/") }, "← All accounts"),
-                                        notice("error", e.message));
+  try { await renderCurrent(); }
+  catch (e) {
+    if (e.message !== "signed out") show(h("button", { class: "link", onclick: () => go("#/") }, "← All accounts"), notice("error", e.message));
   }
 }
 
