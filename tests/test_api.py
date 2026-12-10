@@ -126,3 +126,15 @@ def test_health_is_public_and_says_only_ok(client, mint, pool):
     with TestClient(create_app(pool)) as anonymous:
         r = anonymous.get("/health")
     assert (r.status_code, r.json()) == (200, {"ok": True})
+
+
+def test_the_web_page_is_served_without_a_key_and_loads_nothing_from_elsewhere(pool):
+    from fastapi.testclient import TestClient
+
+    from ledger.api import create_app
+    with TestClient(create_app(pool)) as anonymous:
+        r = anonymous.get("/")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+    assert "Sign in" in r.text and "sessionStorage" in r.text
+    assert "http://" not in r.text and "https://" not in r.text  # no fonts, scripts or trackers from other sites
+    assert ".innerHTML" not in r.text  # ledger text is only ever inserted as text

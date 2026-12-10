@@ -142,3 +142,11 @@ def test_the_docs_page_can_send_the_key(pool):
     transfer = spec["paths"]["/transfers"]["post"]
     assert {"HTTPBearer": []} in transfer["security"]
     assert "authorization" not in {p["name"].lower() for p in transfer.get("parameters", [])}
+
+
+def test_a_client_lists_only_the_accounts_it_may_use(world, api):
+    names = lambda c: {a["name"] for a in c.get("/accounts").json()}
+    assert names(world["shop1"]) == {"a1"}
+    assert names(world["hooks"]) == {"bank:hdfc"}  # granted, not owned
+    assert names(api("ops", admin=True)) == {"a1", "a2", "bank:hdfc"}
+    assert world["shop1"].get("/me").json() == {"client_id": "shop-1", "is_admin": False}

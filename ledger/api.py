@@ -24,17 +24,21 @@ go negative. Settlement accounts and mints are made by the owner with
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 from datetime import timedelta
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, Query, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg_pool import ConnectionPool
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from . import core, db, disputes, fx
+
+# The web page, one self-contained file with no build step and nothing loaded from elsewhere.
+PAGE = Path(__file__).parent / "static" / "index.html"
 
 # strict: 1.5, "100" and true are all rejected rather than coerced.
 Amount = Annotated[int, Field(strict=True, gt=0, le=core.MAX_AMOUNT)]
@@ -167,6 +171,21 @@ def create_app(pool: ConnectionPool | None = None) -> FastAPI:
             response.status_code = 200
             response.headers["Idempotent-Replayed"] = "true"
         return core.get_transaction(c, result.transaction_id)
+
+    @app.get("/", include_in_schema=False)
+    def home():
+        """The web page: sign in with a key, see accounts and statements, send money."""
+        return HTMLResponse(PAGE.read_text(encoding="utf-8"))
+
+    @app.get("/me")
+    def me(who: dict = Depends(client)):
+        """Which client this key belongs to."""
+        return {"client_id": who["id"], "is_admin": who["is_admin"]}
+
+    @app.get("/accounts")
+    def list_accounts(who: dict = Depends(client), c=Depends(conn)):
+        """Every account this key may use, with balances."""
+        return core.list_accounts(c, who)
 
     @app.post("/accounts", status_code=201)
     def create_account(body: AccountIn, who: dict = Depends(client), c=Depends(conn)):

@@ -271,6 +271,20 @@ def can_use(conn, client: dict, account_id: int) -> bool:
         {"a": account_id, "c": client["id"]}).fetchone() is not None
 
 
+def list_accounts(conn, client: dict) -> list[dict]:
+    """Every account this client may use (all of them for an admin), with balances."""
+    return _cur(conn).execute(
+        """SELECT a.id, a.name, a.currency, a.allow_negative, a.shard_group, a.receives_for, a.owner_client,
+                  a.balance, a.held, a.balance - a.held AS available,
+                  (SELECT coalesce(sum(b.balance), 0) FROM accounts b WHERE b.receives_for = a.id) AS unswept
+           FROM accounts a
+           WHERE %(admin)s
+              OR a.owner_client = %(c)s
+              OR EXISTS (SELECT 1 FROM client_grants g WHERE g.client_id = %(c)s AND g.account_id = a.id)
+           ORDER BY a.id""",
+        {"admin": client["is_admin"], "c": client["id"]}).fetchall()
+
+
 def create_shard_group(conn, name: str, currency: str, shards: int) -> list[int]:
     """Owner only. Creates NAME#0 .. NAME#(shards-1), each allowed to go negative."""
     if not isinstance(shards, int) or not 1 <= shards <= 64:
