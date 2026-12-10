@@ -629,6 +629,80 @@ WHERE h.status <> 'pending'
 
 
 -- Audit view: committed facts with no event. Should always be empty.
+-- ------------------------------------------------------- payees and schedules
+-- A payee is a client's name for an account it pays: an address book entry,
+-- not money, so the app may add and remove them.
+CREATE TABLE IF NOT EXISTS payees (
+    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    client_id  text        NOT NULL REFERENCES api_clients (id),
+    name       text        NOT NULL CHECK (length(name) BETWEEN 1 AND 100),
+    account_id bigint      NOT NULL REFERENCES accounts (id),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (client_id, name),
+    UNIQUE (client_id, account_id)
+);
+
+-- A schedule pays the same amount between the same accounts every day, week
+-- or month (a standing instruction). The runner pays each due date once: it
+-- locks the schedule row, posts the payment, and moves next_run on in the
+-- same database transaction, under an idempotency key made of the schedule
+-- and the due date. anchor_day keeps a monthly schedule on its day: one set
+-- for the 31st pays on 28 February and on 31 March again.
+CREATE TABLE IF NOT EXISTS schedules (
+    id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    client_id    text        NOT NULL REFERENCES api_clients (id),
+    from_account bigint      NOT NULL,
+    to_account   bigint      NOT NULL,
+    currency     char(3)     NOT NULL,
+    amount       bigint      NOT NULL CHECK (amount > 0),
+    memo         text        CHECK (length(memo) <= 500),
+    every        text        NOT NULL CHECK (every IN ('day', 'week', 'month')),
+    anchor_day   smallint    NOT NULL CHECK (anchor_day BETWEEN 1 AND 31),
+    next_run     date        NOT NULL,
+    end_date     date,
+    status       text        NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'cancelled', 'finished')),
+    runs         int         NOT NULL DEFAULT 0 CHECK (runs >= 0),
+    failures     int         NOT NULL DEFAULT 0 CHECK (failures >= 0),  -- in a row; three pause it
+    last_run_on  date,
+    last_result  text,
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    FOREIGN KEY (from_account, currency) REFERENCES accounts (id, currency),
+    FOREIGN KEY (to_account, currency)   REFERENCES accounts (id, currency),
+    CHECK (from_account <> to_account),
+    CHECK (end_date IS NULL OR end_date >= next_run OR status <> 'active')
+);
+CREATE INDEX IF NOT EXISTS schedules_due_idx ON schedules (next_run) WHERE status = 'active';
+
+-- What a schedule pays never changes after it is made (cancel it and make a
+-- new one), it is never deleted, and cancelled or finished is final.
+CREATE OR REPLACE FUNCTION ledger_schedule_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'schedules are never deleted; cancel one instead' USING ERRCODE = 'restrict_violation';
+    END IF;
+    IF OLD.status IN ('cancelled', 'finished') THEN
+        RAISE EXCEPTION 'schedule % is %', OLD.id, OLD.status USING ERRCODE = 'restrict_violation';
+    END IF;
+    IF (NEW.client_id, NEW.from_account, NEW.to_account, NEW.currency, NEW.amount, NEW.memo, NEW.every,
+        NEW.anchor_day, NEW.created_at)
+       IS DISTINCT FROM
+       (OLD.client_id, OLD.from_account, OLD.to_account, OLD.currency, OLD.amount, OLD.memo, OLD.every,
+        OLD.anchor_day, OLD.created_at) THEN
+        RAISE EXCEPTION 'what schedule % pays cannot change; cancel it and make a new one', OLD.id
+            USING ERRCODE = 'restrict_violation';
+    END IF;
+    IF NEW.runs < OLD.runs OR NEW.next_run < OLD.next_run THEN
+        RAISE EXCEPTION 'schedule % cannot run backwards', OLD.id USING ERRCODE = 'restrict_violation';
+    END IF;
+    RETURN NEW;
+END $$;
+
+DROP TRIGGER IF EXISTS schedules_guard ON schedules;
+CREATE TRIGGER schedules_guard
+    BEFORE UPDATE OR DELETE ON schedules
+    FOR EACH ROW EXECUTE FUNCTION ledger_schedule_guard();
+
+
 -- ---------------------------------------------------------------- disputes
 -- A dispute (a chargeback) challenges a payment after it settled. Opening one
 -- moves the disputed amount out of the merchant into a suspense account for
@@ -1123,6 +1197,16 @@ GRANT UPDATE (status, captured_amount, capture_transaction_id, resolved_at) ON h
 REVOKE ALL ON outbox, ledger_missing_events FROM PUBLIC, ledger_app;
 GRANT SELECT ON outbox, ledger_missing_events TO ledger_app;
 GRANT UPDATE (attempts, next_attempt_at, delivered_at, dead_at, last_error) ON outbox TO ledger_app;
+
+-- Payees are the client's address book. Schedules are made by the app and
+-- then only move forward (next run, counts, status); the guard holds the rest.
+REVOKE ALL ON payees, schedules FROM PUBLIC, ledger_app;
+GRANT SELECT, DELETE ON payees TO ledger_app;
+GRANT INSERT (client_id, name, account_id) ON payees TO ledger_app;
+GRANT SELECT ON schedules TO ledger_app;
+GRANT INSERT (client_id, from_account, to_account, currency, amount, memo, every, anchor_day, next_run, end_date)
+    ON schedules TO ledger_app;
+GRANT UPDATE (status, next_run, runs, failures, last_run_on, last_result) ON schedules TO ledger_app;
 
 -- Disputes: the app opens and resolves them through the resolution columns;
 -- the guard and the money check decide what is legal. Suspense accounts are

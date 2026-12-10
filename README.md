@@ -589,6 +589,14 @@ person using a bank account expects:
 - **Hold money** for someone (a hotel or fuel pre-authorisation), see pending
   holds, then capture all or part of one or release it.
 - **Balance on a date**, marked final once the books are closed for that day.
+- **Saved payees**: add one by account number, see the name that account is
+  registered under before saving (confirmation of payee), and pay it from
+  the list. Sending to someone new offers to save them. A payee added in the
+  last day, or an account never paid before, gets a warning at the review
+  step, because that is when most payment fraud happens.
+- **Recurring payments**: the same amount every day, week or month, with the
+  next three dates shown before it is set up; pause, resume or cancel it, and
+  see what its last run did.
 
 Money never passes through a float on the page: amounts are parsed from and
 printed to strings in minor units. The key lives in `sessionStorage`, so it
@@ -596,6 +604,42 @@ is gone when the tab closes. Text from the ledger is inserted as text, never
 as HTML. A test checks the page loads nothing from elsewhere and never uses
 `innerHTML`. It works on a phone: narrow screens fold the date under each
 description.
+
+### Recurring payments
+
+```powershell
+.venv\Scripts\python -m ledger.jobs pay-schedules    # from a timer, every few minutes
+```
+
+A recurring payment (a standing instruction) pays the same amount between the
+same accounts every day, week or month. The runner pays each due date of
+each schedule exactly once:
+
+- **One transaction.** It takes the schedule's row lock with `SKIP LOCKED`,
+  posts the payment under the key `schedule-<id>-<due date>`, and moves the
+  next date on, all in one database transaction. Running it twice, or two
+  runners at once, pays nothing twice. Mutation-checked: without the row lock,
+  8 racing runners report 183 payments for 24 due dates (the keys still stop
+  the money moving twice); without the lock and the keys, it does move twice.
+- **Months keep their day.** One set for the 31st pays on 28 February (29th
+  in a leap year) and on 31 March again.
+- **A failed payment is skipped**, as a bank's would be, and recorded; three
+  in a row pause the schedule. A success resets the count.
+- **Missed and paused dates differ.** If the runner was down for some days,
+  each missed date is paid when it next runs. If the client paused the
+  schedule, resuming carries on from the next due date and does not pay the
+  ones it skipped.
+- **It checks access every time.** If the client is revoked or loses the
+  account, the schedule pauses instead of paying.
+- **What it pays cannot change.** Amount, accounts and frequency are fixed
+  when it is made, even for the owner; cancel it and make a new one.
+
+Saved payees are each client's own address book. `GET /payee-check/{id}`
+shows the name and currency an account is registered under, so a mistyped
+number is caught before money goes to it. That is a deliberate exception to
+"another client's account answers 404": it reveals the name and currency of
+an account, never its balance or history, as a bank's confirmation of payee
+does.
 
 ### API
 
@@ -609,6 +653,11 @@ description.
 | `GET /accounts/{id}` | balance, held, available, and for a merchant with buffers, `unswept` |
 | `GET /accounts/{id}/holds?status=` | holds on the account, as payer or payee |
 | `GET /transactions/{id}/dispute` | the payment's dispute, or null |
+| `GET /payees`, `POST /payees`, `DELETE /payees/{id}` | the key's saved payees |
+| `GET /payee-check/{account_id}` | the name and currency an account is registered under |
+| `GET /schedules`, `POST /schedules` | recurring payments: `{from_account, to_account, amount, every, start_date, end_date?, memo?}` |
+| `POST /schedules/{id}/pause`, `/resume`, `/cancel` | only the client that made it |
+| `POST /admin/run-schedules` | admin: pay what is due now (a deployment runs the job instead) |
 | `GET /accounts/{id}/statement` | entries with running balance |
 | `POST /transfers` | requires `Idempotency-Key`; each side is `from_account`/`to_account` (an id) or `from_group`/`to_group` (a shard group, or a merchant with receive buffers, which can only be paid into); 201 when new, 200 plus `Idempotent-Replayed: true` on a retry, 409 for a reused key or an already-posted `external_ref` |
 | `GET /groups/{name}` | a shard group's total balance |
@@ -709,8 +758,9 @@ ledger/jobs.py      scheduled jobs (hold expiry, buffer sweep, daily close)
 ledger/relay.py     delivers outbox events as signed webhooks
 ledger/fx.py        quotes and trades between currencies
 ledger/disputes.py  chargebacks: open into suspense, resolve once
+ledger/schedules.py saved payees and recurring payments, and their runner
 ledger/static/      the web page (one HTML file)
 ledger/bench.py     throughput: one hot account vs shards or buffers vs none
 ledger/demo.py      end-to-end run
-tests/              270 tests: core, holds, shard groups, receive buffers, currencies, disputes, closing the books, events and the relay, API keys and ownership, raw-SQL attacks as the app role, races, API, reconciliation
+tests/              291 tests: core, holds, shard groups, receive buffers, currencies, payees, recurring payments, disputes, closing the books, events and the relay, API keys and ownership, raw-SQL attacks as the app role, races, API, reconciliation
 ```

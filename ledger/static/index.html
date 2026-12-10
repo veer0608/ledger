@@ -23,6 +23,12 @@
            border-bottom: 1px solid var(--line); }
   header .brand { font-weight: 700; font-size: 18px; letter-spacing: .2px; }
   header .who { margin-left: auto; color: var(--muted); font-size: 14px; }
+  nav { display: flex; gap: 4px; }
+  nav a { color: var(--muted); text-decoration: none; padding: 6px 10px; border-radius: 8px; font-weight: 600; font-size: 14px; }
+  nav a.here { color: var(--ink); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  .check { display: flex; gap: 8px; } .check input { flex: 1; }
+  .inline { display: flex; align-items: center; gap: 8px; font-weight: 400; margin-top: 10px; }
+  .inline input { width: auto; }
   main { max-width: 1000px; margin: 24px auto; padding: 0 16px 48px; }
   h1 { font-size: 22px; margin: 0; }
   h2 { font-size: 16px; margin: 28px 0 10px; color: var(--muted); font-weight: 600; }
@@ -97,6 +103,7 @@
 <body>
 <header>
   <span class="brand">ledger</span>
+  <nav id="nav" hidden><a href="#/">Accounts</a><a href="#/payees">Payees</a><a href="#/recurring">Recurring</a></nav>
   <span class="who" id="who"></span>
   <button class="link" id="signout" hidden>Sign out</button>
 </header>
@@ -113,7 +120,7 @@
 const KEY = "ledger.key";             // sessionStorage: gone when the tab closes
 const EXPONENT = { JPY: 0, KWD: 3 };  // minor-unit digits; 2 for everything else
 const SYMBOL = { INR: "₹", USD: "$", EUR: "€", GBP: "£", JPY: "¥", SGD: "S$", AED: "AED " };
-const state = { me: null, accounts: [] };
+const state = { me: null, accounts: [], payees: [] };
 
 // ---------------------------------------------------------------- helpers
 
@@ -234,6 +241,72 @@ function payeePicker(currency, exclude) {
   } };
 }
 
+// Who to pay, for sending and for recurring payments: a saved payee, one of
+// your own accounts, or someone new by account number, checked against the
+// name the account is registered under before anything is sent.
+function recipientPicker(currency, exclude, presetTo) {
+  const payees = state.payees.filter((p) => p.currency === currency && p.account_id !== exclude);
+  const own = state.accounts.filter((a) => a.currency === currency && a.id !== exclude && a.owner_client === state.me.client_id
+                                          && !payees.some((p) => p.account_id === a.id));  // listed once, under its payee name
+  const select = h("select", { id: "to", required: true },
+    h("option", { value: "", disabled: true, selected: !presetTo }, "Choose who to pay…"),
+    payees.length ? h("optgroup", { label: "Saved payees" }, payees.map((p) =>
+      h("option", { value: `p${p.id}`, selected: presetTo === p.account_id }, `${p.name}${p.is_new ? " (new)" : ""} · #${p.account_id}`))) : null,
+    own.length ? h("optgroup", { label: "Your accounts" }, own.map((a) =>
+      h("option", { value: `a${a.id}`, selected: presetTo === a.id }, `${a.name} · #${a.id}`))) : null,
+    h("option", { value: "new" }, "Someone new, by account number…"));
+  const number = h("input", { id: "to-number", type: "number", min: "1", step: "1", placeholder: "Account number" });
+  const checkBtn = h("button", { type: "button" }, "Check");
+  const found = h("div");
+  const save = h("input", { type: "checkbox", id: "save-payee", checked: true });
+  const saveName = h("input", { id: "payee-name", maxlength: "100", placeholder: "Name to save them under" });
+  const newBox = h("div", { hidden: true },
+    h("label", { for: "to-number" }, "Their account number"), h("div", { class: "check" }, number, checkBtn), found,
+    h("label", { class: "inline" }, save, "Save as a payee"), saveName);
+  let checked = null;
+  async function check() {
+    checked = null;
+    const id = Number(number.value);
+    if (!Number.isInteger(id) || id <= 0) throw new Error("Enter their account number.");
+    if (id === exclude) throw new Error("That is the account you are paying from.");
+    const { data } = await api("GET", `/payee-check/${id}`);
+    if (data.currency !== currency) throw new Error(`That account holds ${data.currency}; this payment is in ${currency}.`);
+    checked = data;
+    found.replaceChildren(notice("info", `Registered to: ${data.name} · ${data.currency}. Make sure that is who you mean to pay.`));
+    if (!saveName.value) saveName.value = data.name;
+    return data;
+  }
+  checkBtn.onclick = () => check().catch((e) => fail(found, e));
+  number.oninput = () => { checked = null; found.replaceChildren(); };
+  save.onchange = () => { saveName.hidden = !save.checked; };
+  select.onchange = () => { newBox.hidden = select.value !== "new"; if (!newBox.hidden) number.focus(); };
+  return {
+    nodes: [select, newBox],
+    // -> { to, label, newPayee, saveAs }
+    async resolve() {
+      const v = select.value;
+      if (!v) throw new Error("Choose who to pay.");
+      if (v.startsWith("p")) {
+        const p = state.payees.find((x) => x.id === Number(v.slice(1)));
+        return { to: p.account_id, label: `${p.name} (${p.account_name}) · #${p.account_id}`, newPayee: p.is_new };
+      }
+      if (v.startsWith("a")) { const a = acct(v.slice(1)); return { to: a.id, label: `${a.name} · #${a.id}` }; }
+      const data = checked || await check();
+      return { to: data.id, label: `${data.name} · #${data.id}`, newPayee: "first",
+               saveAs: save.checked ? (saveName.value.trim() || data.name) : null };
+    },
+  };
+}
+
+async function loadPayees() { state.payees = (await api("GET", "/payees")).data; }
+async function savePayee(name, accountId) {
+  try { await api("POST", "/payees", { name, account_id: accountId }); await loadPayees(); return null; }
+  catch (e) { return e.message; }
+}
+const NEW_PAYEE_WARNING = "This payee was added in the last day. Most payment fraud happens right after a new payee is added, so check the account is right.";
+const FIRST_TIME_WARNING = "You have not paid this account before. Check the name it is registered under is who you mean to pay: a payment to the wrong account can only be refunded by its owner.";
+const payeeWarning = (who) => who.newPayee ? notice("error", who.newPayee === "first" ? FIRST_TIME_WARNING : NEW_PAYEE_WARNING) : null;
+
 // ---------------------------------------------------------------- sign in
 
 function signOut(message) {
@@ -242,6 +315,7 @@ function signOut(message) {
   closeDialog();
   document.getElementById("who").textContent = "";
   document.getElementById("signout").hidden = true;
+  document.getElementById("nav").hidden = true;
   renderSignIn(message);
 }
 
@@ -263,6 +337,8 @@ function renderSignIn(message) {
 
 async function start() {
   state.me = (await api("GET", "/me")).data;
+  await loadPayees();
+  document.getElementById("nav").hidden = false;
   document.getElementById("who").textContent = `Signed in as ${state.me.client_id}${state.me.is_admin ? " (admin)" : ""}`;
   document.getElementById("signout").hidden = false;
   route();
@@ -390,7 +466,12 @@ function downloadCsv(a) {
 // ---------------------------------------------------------------- send money
 
 function sendDialog(fromId) {
-  const spendable = state.accounts.filter((a) => !a.receives_for);
+  // sendDialog(accountId) from an account page, or sendDialog({ from, to }) to pay a saved payee.
+  const presetTo = typeof fromId === "object" ? fromId?.to : null;
+  if (typeof fromId === "object") fromId = fromId?.from;
+  const mine = (a) => a.owner_client === state.me.client_id;
+  // Your own accounts first, so a system account an admin can see is never the default.
+  const spendable = state.accounts.filter((a) => !a.receives_for).sort((x, y) => mine(y) - mine(x));
   if (!spendable.length) return openDialog(title("Send money"), notice("info", "Open an account first."),
     h("div", { class: "actions" }, h("button", { onclick: closeDialog }, "Close")));
   const key = newKey();  // one per payment: pressing Confirm twice cannot pay twice
@@ -401,25 +482,26 @@ function sendDialog(fromId) {
 
   function step1() {
     const src = acct(from.value);
-    payee = payeePicker(src.currency, src.id);
+    payee = recipientPicker(src.currency, src.id, presetTo);
     amt = amountInput(src.currency);
     memo = memo || h("input", { id: "memo", maxlength: "500", placeholder: "What is it for? (optional)" });
     from.onchange = step1;
     openDialog(title("Send money", "To anyone with an account here, in the same currency."),
       h("form", { onsubmit: (ev) => { ev.preventDefault(); review(); } },
         h("label", { for: "from" }, "From"), from,
-        h("label", { for: "to" }, "To"), payee.select, payee.other,
+        h("label", { for: "to" }, "To"), payee.nodes,
         h("label", { for: "amount" }, "Amount"), amt.field,
         h("label", { for: "memo" }, "Note"), memo, status,
         h("div", { class: "actions" }, h("button", { type: "button", onclick: closeDialog }, "Cancel"),
           h("button", { class: "primary", type: "submit" }, "Review"))));
-    amt.input.focus();
+    if (presetTo) amt.input.focus(); else payee.nodes[0].focus();
   }
 
-  function review() {
+  async function review() {
     const src = acct(from.value);
-    let minor, to;
-    try { to = payee.value(); minor = parseAmount(amt.input.value, src.currency); } catch (e) { return fail(status, e); }
+    let minor, who;
+    try { minor = parseAmount(amt.input.value, src.currency); who = await payee.resolve(); } catch (e) { return fail(status, e); }
+    const to = who.to;
     if (minor > src.available && !src.allow_negative)
       return fail(status, new Error(`${src.name} has only ${money(src.available, src.currency)} available.`));
     const confirm = h("button", { class: "primary" }, `Send ${money(minor, src.currency)}`);
@@ -429,12 +511,14 @@ function sendDialog(fromId) {
       try {
         const { data, replayed } = await api("POST", "/transfers",
           { from_account: src.id, to_account: to, amount: minor, memo: memo.value.trim() || null }, key);
-        done(data, replayed);
+        const saveError = who.saveAs ? await savePayee(who.saveAs, to) : null;
+        done(data, replayed, who.saveAs && !saveError ? `Saved ${who.saveAs} as a payee.` : saveError);
       } catch (e) { fail(err, e); confirm.disabled = false; confirm.textContent = `Send ${money(minor, src.currency)}`; }
     };
     openDialog(title("Check before you send", "Payments cannot be edited afterwards; a mistake is fixed with a refund."),
       h("div", { class: "hero" }, h("div", { class: "big" }, money(minor, src.currency))),
-      summary([["From", `${src.name} · #${src.id}`], ["To", `${nameOf(to)} · #${to}`],
+      payeeWarning(who),
+      summary([["From", `${src.name} · #${src.id}`], ["To", who.label],
                memo.value.trim() ? ["Note", memo.value.trim()] : null,
                ["Left afterwards", money(src.available - minor, src.currency)]]),
       err,
@@ -442,12 +526,13 @@ function sendDialog(fromId) {
     confirm.focus();
   }
 
-  function done(txn, replayed) {
+  function done(txn, replayed, payeeNote) {
     const src = acct(from.value);
     openDialog(title(replayed ? "Already sent" : "Sent"),
       notice(replayed ? "info" : "ok", replayed
         ? "This payment had already gone through, so nothing was sent twice."
         : "The money has moved."),
+      payeeNote ? notice("info", payeeNote) : null,
       receiptSummary(txn),
       h("div", { class: "actions" },
         h("button", { onclick: () => receiptDialog(txn.id) }, "View receipt"),
@@ -731,10 +816,218 @@ function openAccountDialog() {
   name.focus();
 }
 
+// ---------------------------------------------------------------- dates
+
+const parseDay = (iso) => { const [y, m, d] = iso.split("-").map(Number); return new Date(y, m - 1, d); };
+const isoDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const showDay = (iso) => parseDay(iso).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+const ordinal = (n) => n + ([11, 12, 13].includes(n) ? "th" : ({ 1: "st", 2: "nd", 3: "rd" })[n % 10] || "th");
+// Same rule as the server: a monthly payment keeps its day where the month has one.
+function stepDay(d, every, anchor) {
+  if (every === "day") return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1);
+  if (every === "week") return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 7);
+  const last = new Date(d.getFullYear(), d.getMonth() + 2, 0).getDate();
+  return new Date(d.getFullYear(), d.getMonth() + 1, Math.min(anchor, last));
+}
+function howOften(every, anchor, nextIso) {
+  if (every === "day") return "Every day";
+  if (every === "week") return `Every ${parseDay(nextIso).toLocaleDateString(undefined, { weekday: "long" })}`;
+  return `Monthly on the ${ordinal(anchor)}${anchor > 28 ? " (or the month's last day)" : ""}`;
+}
+const payeeName = (accountId) => state.payees.find((p) => p.account_id === accountId)?.name ?? nameOf(accountId);
+
+// ---------------------------------------------------------------- payees
+
+async function renderPayees(flash) {
+  await Promise.all([loadAccounts(), loadPayees()]);
+  const rows = state.payees.map((p) => h("tr", {},
+    h("td", {}, h("b", {}, p.name), p.is_new ? h("span", { class: "tag warn", title: "Added in the last day" }, "new") : null,
+      h("div", { class: "small muted" }, `Registered to ${p.account_name}`)),
+    h("td", { class: "hide-sm" }, `#${p.account_id}`, h("span", { class: "tag" }, p.currency)),
+    h("td", { class: "muted hide-sm" }, when(p.created_at)),
+    h("td", { class: "num" },
+      h("button", { class: "small", onclick: () => payPayee(p) }, "Pay"), " ",
+      h("button", { class: "small danger", onclick: () => removePayee(p) }, "Remove"))));
+  show(
+    h("div", { class: "row" }, h("h1", {}, "Payees"), h("span", { class: "spacer" }),
+      h("button", { class: "primary", onclick: addPayeeDialog }, "Add payee")),
+    flash || null,
+    h("p", { class: "muted" }, "People and businesses you pay. Each is checked against the name its account is registered under when you add it."),
+    h("div", { class: "panel" }, rows.length ? h("table", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Payee"), h("th", { class: "hide-sm" }, "Account"), h("th", { class: "hide-sm" }, "Added"), h("th", {}))),
+      h("tbody", {}, rows)) : h("div", { class: "empty" }, "No payees yet. Add one, or tick “Save as a payee” when you send money to someone new.")));
+}
+
+function payPayee(p) {
+  const from = state.accounts.find((a) => a.currency === p.currency && a.owner_client === state.me.client_id && !a.receives_for);
+  sendDialog({ from: from?.id, to: p.account_id });
+}
+
+async function removePayee(p) {
+  if (!confirm(`Remove ${p.name} from your payees? Payments already made are not affected.`)) return;
+  try { await api("DELETE", `/payees/${p.id}`); renderPayees(notice("ok", `${p.name} removed.`)); }
+  catch (e) { renderPayees(notice("error", e.message)); }
+}
+
+function addPayeeDialog() {
+  const number = h("input", { id: "payee-account", type: "number", min: "1", step: "1", required: true, placeholder: "Account number" });
+  const name = h("input", { id: "payee-name", maxlength: "100", required: true, placeholder: "e.g. Landlord" });
+  const found = h("div"), status = h("div");
+  const save = h("button", { class: "primary", type: "submit", disabled: true }, "Save payee");
+  let checked = null;
+  const check = async () => {
+    checked = null; save.disabled = true;
+    try {
+      const { data } = await api("GET", `/payee-check/${Number(number.value)}`);
+      checked = data;
+      found.replaceChildren(notice("info", `Registered to: ${data.name} · ${data.currency}${data.receives_only ? " (takes payments only)" : ""}.`));
+      if (!name.value) name.value = data.name;
+      save.disabled = false;
+    } catch (e) { fail(found, e); }
+  };
+  number.oninput = () => { checked = null; save.disabled = true; found.replaceChildren(); };
+  openDialog(title("Add a payee", "Enter their account number and check who it belongs to before saving."),
+    h("form", { onsubmit: async (ev) => {
+        ev.preventDefault();
+        if (!checked) return check();
+        try {
+          await api("POST", "/payees", { name: name.value.trim(), account_id: checked.id });
+          closeDialog();
+          renderPayees(notice("ok", `${name.value.trim()} saved. For the first day, payments to them show a warning.`));
+        } catch (e) { fail(status, e); }
+      } },
+      h("label", { for: "payee-account" }, "Account number"), h("div", { class: "check" }, number, h("button", { type: "button", onclick: check }, "Check")),
+      found,
+      h("label", { for: "payee-name" }, "Name"), name, status,
+      h("div", { class: "actions" }, h("button", { type: "button", onclick: closeDialog }, "Cancel"), save)));
+  number.focus();
+}
+
+// ---------------------------------------------------------------- recurring payments
+
+async function renderRecurring(flash) {
+  const [{ data: list }] = await Promise.all([api("GET", "/schedules"), loadAccounts(), loadPayees()]);
+  const statusTag = { active: "tag", paused: "tag warn", cancelled: "tag", finished: "tag" };
+  const act = (sch, action, label, cls) => h("button", { class: `small ${cls || ""}`, onclick: () => changeSchedule(sch, action) }, label);
+  const rows = list.map((x) => h("tr", {},
+    h("td", {}, h("b", {}, payeeName(x.to_account)), h("span", { class: statusTag[x.status] }, x.status),
+      h("div", { class: "small muted" }, `${howOften(x.every, x.anchor_day, x.next_run)} from ${nameOf(x.from_account)}`
+        + (x.end_date ? `, until ${showDay(x.end_date)}` : "") + (x.memo ? ` · ${x.memo}` : "")),
+      x.last_result ? h("div", { class: "small muted" }, `Last: ${x.last_result}`) : null),
+    h("td", { class: "hide-sm" }, ["active", "paused"].includes(x.status) ? showDay(x.next_run) : "—"),
+    h("td", { class: "num" }, money(x.amount, x.currency)),
+    h("td", { class: "num" },
+      x.status === "active" ? [act(x, "pause", "Pause"), " ", act(x, "cancel", "Cancel", "danger")] : null,
+      x.status === "paused" ? [act(x, "resume", "Resume"), " ", act(x, "cancel", "Cancel", "danger")] : null)));
+  show(
+    h("div", { class: "row" }, h("h1", {}, "Recurring payments"), h("span", { class: "spacer" }),
+      state.me.is_admin ? h("button", { onclick: runDue, title: "In a deployment a timer does this every few minutes" }, "Run due payments now") : null,
+      h("button", { class: "primary", onclick: () => recurringDialog() }, "New recurring payment")),
+    flash || null,
+    h("p", { class: "muted" }, "Pays the same amount on a schedule. Each due date is paid once; if there is not enough money that payment is skipped, and three skips in a row pause it."),
+    h("div", { class: "panel" }, rows.length ? h("table", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "To"), h("th", { class: "hide-sm" }, "Next payment"), h("th", { class: "num" }, "Amount"), h("th", {}))),
+      h("tbody", {}, rows)) : h("div", { class: "empty" }, "No recurring payments yet.")));
+}
+
+async function changeSchedule(x, action) {
+  if (action === "cancel" && !confirm(`Cancel the recurring payment to ${payeeName(x.to_account)}? This cannot be undone; you can set up a new one.`)) return;
+  try {
+    const { data } = await api("POST", `/schedules/${x.id}/${action}`);
+    const said = { pause: "Paused. Nothing is paid until you resume it.",
+                   resume: `Resumed. The next payment is on ${showDay(data.next_run)}; dates skipped while paused are not paid.`,
+                   cancel: "Cancelled." }[action];
+    renderRecurring(notice("ok", said));
+  } catch (e) { renderRecurring(notice("error", e.message)); }
+}
+
+async function runDue() {
+  try {
+    const { data } = await api("POST", "/admin/run-schedules");
+    renderRecurring(notice("ok", `Paid ${data.paid}, skipped ${data.failed}, paused ${data.paused}, finished ${data.finished}.`));
+  } catch (e) { renderRecurring(notice("error", e.message)); }
+}
+
+function recurringDialog() {
+  const own = state.accounts.filter((a) => a.owner_client === state.me.client_id && !a.receives_for);
+  if (!own.length) return openDialog(title("New recurring payment"), notice("info", "Open an account first."),
+    h("div", { class: "actions" }, h("button", { onclick: closeDialog }, "Close")));
+  const from = h("select", { id: "from" }, own.map((a) => h("option", { value: a.id }, `${a.name} · ${money(a.available, a.currency)} available`)));
+  const every = h("select", { id: "every" }, [["month", "Every month"], ["week", "Every week"], ["day", "Every day"]].map(([v, t]) => h("option", { value: v }, t)));
+  const start = h("input", { id: "start", type: "date", required: true, value: isoDay(new Date()), min: isoDay(new Date()) });
+  const end = h("input", { id: "end", type: "date" });
+  const memo = h("input", { id: "memo", maxlength: "500", placeholder: "e.g. rent" });
+  const status = h("div");
+  let payee, amt;
+  const box = h("div");
+  function build() {
+    const src = acct(from.value);
+    payee = recipientPicker(src.currency, src.id);
+    amt = amountInput(src.currency);
+    box.replaceChildren(h("label", { for: "to" }, "To"), ...payee.nodes, h("label", { for: "amount" }, "Amount each time"), amt.field);
+  }
+  from.onchange = build;
+  build();
+  openDialog(title("New recurring payment", "The same amount, paid automatically on a schedule."),
+    h("form", { onsubmit: async (ev) => {
+        ev.preventDefault();
+        const src = acct(from.value);
+        let minor, who;
+        try { minor = parseAmount(amt.input.value, src.currency); who = await payee.resolve(); } catch (e) { return fail(status, e); }
+        if (end.value && end.value < start.value) return fail(status, new Error("The last date cannot be before the first."));
+        reviewRecurring({ src, who, minor, every: every.value, start: start.value, end: end.value || null, memo: memo.value.trim() || null });
+      } },
+      h("label", { for: "from" }, "From"), from, box,
+      h("label", { for: "every" }, "How often"), every,
+      h("label", { for: "start" }, "First payment"), start,
+      h("label", { for: "end" }, "Last payment (optional)"), end,
+      h("label", { for: "memo" }, "Note"), memo, status,
+      h("div", { class: "actions" }, h("button", { type: "button", onclick: closeDialog }, "Cancel"),
+        h("button", { class: "primary", type: "submit" }, "Review"))));
+}
+
+function reviewRecurring(r) {
+  const anchor = parseDay(r.start).getDate(), dates = [];
+  for (let d = parseDay(r.start); dates.length < 3; d = stepDay(d, r.every, anchor)) {
+    if (r.end && isoDay(d) > r.end) break;
+    dates.push(isoDay(d));
+  }
+  const err = h("div");
+  const ok = h("button", { class: "primary" }, "Set up payment");
+  ok.onclick = async () => {
+    ok.disabled = true;
+    try {
+      await api("POST", "/schedules", { from_account: r.src.id, to_account: r.who.to, amount: r.minor, every: r.every,
+                                        start_date: r.start, end_date: r.end, memo: r.memo });
+      const saveError = r.who.saveAs ? await savePayee(r.who.saveAs, r.who.to) : null;
+      closeDialog();
+      go("#/recurring");
+      renderRecurring(notice("ok", `Set up. The first payment is on ${showDay(r.start)}.` + (saveError ? ` (${saveError})` : "")));
+    } catch (e) { fail(err, e); ok.disabled = false; }
+  };
+  openDialog(title("Check the schedule"),
+    h("div", { class: "hero" }, h("div", { class: "big" }, money(r.minor, r.src.currency)),
+      h("div", { class: "muted" }, howOften(r.every, anchor, r.start))),
+    payeeWarning(r.who),
+    summary([["From", `${r.src.name} · #${r.src.id}`], ["To", r.who.label],
+             ["Next payments", dates.map(showDay).join(" · ") + (dates.length === 3 ? " · …" : "")],
+             r.end ? ["Last payment by", showDay(r.end)] : ["Ends", "When you cancel it"],
+             r.memo ? ["Note", r.memo] : null]),
+    err, h("div", { class: "actions" }, h("button", { onclick: recurringDialog }, "Back"), ok));
+}
+
 // ---------------------------------------------------------------- routing
 
 function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
-function renderCurrent() { const m = location.hash.match(/^#\/account\/(\d+)$/); return m ? renderAccount(Number(m[1])) : renderAccounts(); }
+function renderCurrent() {
+  const m = location.hash.match(/^#\/account\/(\d+)$/);
+  for (const a of document.querySelectorAll("nav a"))
+    a.classList.toggle("here", a.getAttribute("href") === (m ? "#/" : location.hash || "#/"));
+  if (m) return renderAccount(Number(m[1]));
+  if (location.hash === "#/payees") return renderPayees();
+  if (location.hash === "#/recurring") return renderRecurring();
+  return renderAccounts();
+}
 
 async function route() {
   if (!state.me) return;

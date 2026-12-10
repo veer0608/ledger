@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from pathlib import Path
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, Query, Request, Response
@@ -35,7 +35,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg_pool import ConnectionPool
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
-from . import core, db, disputes, fx
+from . import core, db, disputes, fx, schedules
 
 # The web page, one self-contained file with no build step and nothing loaded from elsewhere.
 PAGE = Path(__file__).parent / "static" / "index.html"
@@ -112,6 +112,25 @@ class ResolveIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     outcome: Literal["won", "lost"]
+
+
+class PayeeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Annotated[str, Field(min_length=1, max_length=100)]
+    account_id: int
+
+
+class ScheduleIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    from_account: int
+    to_account: int
+    amount: Amount
+    every: Literal["day", "week", "month"]
+    start_date: date
+    end_date: date | None = None
+    memo: Annotated[str | None, Field(max_length=500)] = None
 
 
 class CaptureIn(BaseModel):
@@ -345,6 +364,49 @@ def create_app(pool: ConnectionPool | None = None) -> FastAPI:
         get_transaction(transaction_id, who, c)
         row = c.execute("SELECT id FROM disputes WHERE transaction_id = %s", (transaction_id,)).fetchone()
         return None if row is None else disputes.get_dispute(c, row[0])
+
+    @app.get("/payees")
+    def list_payees(who: dict = Depends(client), c=Depends(conn)):
+        """This key's saved payees, each with the account's registered name and whether it is new."""
+        return schedules.list_payees(c, who["id"])
+
+    @app.get("/payee-check/{account_id}")
+    def check_payee(account_id: int, who: dict = Depends(client), c=Depends(conn)):
+        """Confirmation of payee: the name and currency an account is registered under, never its balance."""
+        return schedules.check_account(c, account_id)
+
+    @app.post("/payees", status_code=201)
+    def add_payee(body: PayeeIn, who: dict = Depends(client), c=Depends(conn)):
+        return schedules.add_payee(c, who["id"], body.name, body.account_id)
+
+    @app.delete("/payees/{payee_id}", status_code=204)
+    def remove_payee(payee_id: int, who: dict = Depends(client), c=Depends(conn)):
+        schedules.remove_payee(c, who["id"], payee_id)
+        return Response(status_code=204)
+
+    @app.get("/schedules")
+    def list_schedules(who: dict = Depends(client), c=Depends(conn)):
+        """This key's recurring payments (every one, for an admin)."""
+        return schedules.list_for(c, who)
+
+    @app.post("/schedules", status_code=201)
+    def create_schedule(body: ScheduleIn, who: dict = Depends(client), c=Depends(conn)):
+        """A recurring payment: the same amount every day, week or month from start_date."""
+        usable(c, who, body.from_account)
+        return schedules.create(c, who, from_account=body.from_account, to_account=body.to_account,
+                                amount=body.amount, every=body.every, start=body.start_date, end=body.end_date,
+                                memo=body.memo)
+
+    @app.post("/schedules/{schedule_id}/{action}")
+    def change_schedule(schedule_id: int, action: Literal["pause", "resume", "cancel"],
+                        who: dict = Depends(client), c=Depends(conn)):
+        return schedules.set_status(c, who, schedule_id, action)
+
+    @app.post("/admin/run-schedules")
+    def run_schedules(who: dict = Depends(client), c=Depends(conn)):
+        """Admin: pay what is due now. In a deployment `python -m ledger.jobs pay-schedules` does this on a timer."""
+        admin(who)
+        return schedules.run_due(c)
 
     @app.get("/health")
     def health(c=Depends(conn)):

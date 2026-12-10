@@ -2,6 +2,7 @@
 
     python -m ledger.jobs expire-holds
     python -m ledger.jobs sweep
+    python -m ledger.jobs pay-schedules               # recurring payments due today, IST
     python -m ledger.jobs close                       # through the end of yesterday, IST
     python -m ledger.jobs close --through 2026-11-30T23:59:59.999999+05:30
 
@@ -24,12 +25,12 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, time, timedelta
 
-from . import core, db, recon
+from . import core, db, recon, schedules
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Ledger scheduled jobs.")
-    ap.add_argument("job", choices=["expire-holds", "sweep", "close"])
+    ap.add_argument("job", choices=["expire-holds", "sweep", "close", "pay-schedules"])
     ap.add_argument("--through", type=datetime.fromisoformat,
                     help="close: an ISO timestamp with an offset; default is the end of yesterday, IST")
     ap.add_argument("--batch", type=int, default=1000)
@@ -47,6 +48,10 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"nothing to close: {exc}")
                     return 0
                 print(f"closed the books through {through.isoformat()}; {n} account snapshot(s)")
+                return 0
+            if args.job == "pay-schedules":
+                counts = schedules.run_due(conn)
+                print("recurring payments: " + ", ".join(f"{n} {what}" for what, n in counts.items()))
                 return 0
             if args.job == "sweep":
                 print(f"swept {core.sweep_all(conn)} buffer(s)")
