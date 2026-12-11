@@ -1269,6 +1269,188 @@ WHERE s.balance <> (SELECT coalesce(sum(e.amount), 0) FROM entries e
                     WHERE e.account_id = s.account_id AND e.created_at <= s.as_of);
 
 
+-- -------------------------------------------------------- account controls
+-- An owner can freeze an account (nothing leaves it; money can still
+-- arrive) and cap what leaves it per day (Indian calendar day). Lowering the
+-- cap is instant; raising or removing it waits 24 hours, because someone who
+-- has taken over an account raises the limit first. The app has no write on
+-- this table: the two functions below are the only way in, so the delay
+-- cannot be skipped by writing the row.
+--
+-- "Leaves" means a payment or transfer, a currency conversion, a
+-- hold (counted when it is placed, at its amount; at what was captured once
+-- captured; not at all once released). Not counted, and not stopped by a
+-- freeze: a capture (its hold was checked), a reversal (money goes back to
+-- where it came from), and a dispute step (the network takes it back).
+CREATE TABLE IF NOT EXISTS account_controls (
+    account_id    bigint PRIMARY KEY REFERENCES accounts (id),
+    frozen_at     timestamptz,
+    daily_limit   bigint CHECK (daily_limit > 0),
+    -- A raise waiting out its delay. pending_from set with pending_limit
+    -- NULL means "no limit" is waiting.
+    pending_limit bigint CHECK (pending_limit > 0),
+    pending_from  timestamptz,
+    updated_at    timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE OR REPLACE FUNCTION ledger_day_start() RETURNS timestamptz LANGUAGE sql STABLE AS $$
+    -- India keeps +05:30 all year, so a fixed offset is exact (and needs no tz database).
+    SELECT (date_trunc('day', (now() AT TIME ZONE 'UTC') + interval '5 hours 30 minutes')
+            - interval '5 hours 30 minutes') AT TIME ZONE 'UTC'
+$$;
+
+CREATE OR REPLACE FUNCTION ledger_effective_limit(c account_controls) RETURNS bigint LANGUAGE sql STABLE AS $$
+    SELECT CASE WHEN c.pending_from IS NOT NULL AND c.pending_from <= now() THEN c.pending_limit ELSE c.daily_limit END
+$$;
+
+-- Is this transaction one that controls do not apply to?
+CREATE OR REPLACE FUNCTION ledger_control_exempt(txn bigint) RETURNS boolean LANGUAGE sql STABLE AS $$
+    SELECT EXISTS (SELECT 1 FROM transactions WHERE id = txn AND reverses_id IS NOT NULL)
+        OR EXISTS (SELECT 1 FROM holds WHERE capture_transaction_id = txn)
+        OR EXISTS (SELECT 1 FROM disputes WHERE txn IN (open_transaction_id, close_transaction_id))
+$$;
+
+CREATE OR REPLACE FUNCTION ledger_spent_today(account bigint) RETURNS bigint LANGUAGE sql STABLE AS $$
+    SELECT (SELECT coalesce(-sum(e.amount), 0) FROM entries e
+            WHERE e.account_id = account AND e.amount < 0 AND e.created_at >= ledger_day_start()
+              AND NOT ledger_control_exempt(e.transaction_id))
+         + (SELECT coalesce(sum(CASE status WHEN 'pending' THEN amount WHEN 'captured' THEN captured_amount ELSE 0 END), 0)
+            FROM holds WHERE account_id = account AND created_at >= ledger_day_start())
+$$;
+
+-- Raises if money may not leave ACCOUNT now. Called at COMMIT for postings
+-- (after the payment's own entries count) and before a hold is placed.
+DROP FUNCTION IF EXISTS ledger_check_controls(bigint, bigint);
+CREATE OR REPLACE FUNCTION ledger_check_controls(account bigint, adding bigint, txn bigint) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+    c account_controls;
+    cap bigint;
+    spent bigint;
+    this bigint;
+    cur text;
+    e int;
+BEGIN
+    SELECT * INTO c FROM account_controls WHERE account_id = account;
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+    IF c.frozen_at IS NOT NULL THEN
+        RAISE EXCEPTION 'account % is frozen: money cannot leave it until it is unfrozen', account
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'account_frozen';
+    END IF;
+    cap := ledger_effective_limit(c);
+    IF cap IS NOT NULL THEN
+        spent := ledger_spent_today(account) + adding;
+        IF spent > cap THEN
+            -- Say it the way the owner thinks of it: how much more may go today.
+            this := adding + coalesce((SELECT -sum(amount) FROM entries
+                                       WHERE transaction_id = txn AND account_id = account AND amount < 0), 0);
+            SELECT a.currency, k.exponent INTO cur, e FROM accounts a JOIN currencies k ON k.code = a.currency
+            WHERE a.id = account;
+            RAISE EXCEPTION 'daily limit: only % % more can leave account % today (the limit is % % a day)',
+                cur, round(greatest(cap - (spent - this), 0)::numeric / 10::numeric ^ e, e), account,
+                cur, round(cap::numeric / 10::numeric ^ e, e)
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'daily_limit';
+        END IF;
+    END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION ledger_controls_on_entry() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.amount < 0 AND NOT ledger_control_exempt(NEW.transaction_id) THEN
+        PERFORM ledger_check_controls(NEW.account_id, 0, NEW.transaction_id);
+    END IF;
+    RETURN NULL;
+END $$;
+
+DROP TRIGGER IF EXISTS entries_account_controls ON entries;
+CREATE CONSTRAINT TRIGGER entries_account_controls
+    AFTER INSERT ON entries DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION ledger_controls_on_entry();
+
+CREATE OR REPLACE FUNCTION ledger_controls_on_hold() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM ledger_check_controls(NEW.account_id, NEW.amount, NULL);
+    RETURN NEW;
+END $$;
+
+DROP TRIGGER IF EXISTS holds_account_controls ON holds;
+CREATE TRIGGER holds_account_controls BEFORE INSERT ON holds
+    FOR EACH ROW EXECUTE FUNCTION ledger_controls_on_hold();
+
+-- The only writers. Each tells the account's owner, as a bank would.
+CREATE OR REPLACE FUNCTION ledger_set_frozen(account bigint, frozen boolean) RETURNS account_controls
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE
+    c account_controls;
+    owner text;
+BEGIN
+    SELECT owner_client INTO owner FROM accounts WHERE id = account;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'account % not found', account USING ERRCODE = 'no_data_found';
+    END IF;
+    INSERT INTO account_controls (account_id) VALUES (account) ON CONFLICT DO NOTHING;
+    SELECT * INTO c FROM account_controls WHERE account_id = account FOR UPDATE;
+    IF (c.frozen_at IS NOT NULL) = frozen THEN
+        RETURN c;
+    END IF;
+    UPDATE account_controls SET frozen_at = CASE WHEN frozen THEN now() END, updated_at = now()
+    WHERE account_id = account RETURNING * INTO c;
+    IF owner IS NOT NULL THEN
+        INSERT INTO notifications (client_id, kind, account_id, data)
+        VALUES (owner, CASE WHEN frozen THEN 'controls.frozen' ELSE 'controls.unfrozen' END, account, '{}');
+    END IF;
+    RETURN c;
+END $$;
+
+CREATE OR REPLACE FUNCTION ledger_set_daily_limit(account bigint, new_limit bigint) RETURNS account_controls
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE
+    c account_controls;
+    cur bigint;
+    owner text;
+    cur_name text;
+    kind text;
+BEGIN
+    SELECT owner_client, currency INTO owner, cur_name FROM accounts WHERE id = account;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'account % not found', account USING ERRCODE = 'no_data_found';
+    END IF;
+    IF new_limit IS NOT NULL AND new_limit <= 0 THEN
+        RAISE EXCEPTION 'a daily limit must be more than zero' USING ERRCODE = 'check_violation',
+            CONSTRAINT = 'account_controls_daily_limit_check';
+    END IF;
+    INSERT INTO account_controls (account_id) VALUES (account) ON CONFLICT DO NOTHING;
+    SELECT * INTO c FROM account_controls WHERE account_id = account FOR UPDATE;
+    -- A raise whose wait is over becomes the limit first.
+    cur := ledger_effective_limit(c);
+    IF c.pending_from IS NOT NULL AND c.pending_from <= now() THEN
+        c.daily_limit := cur;
+    END IF;
+    IF new_limit IS NOT DISTINCT FROM cur THEN
+        kind := NULL;  -- same as now: just drop any raise that was waiting
+        UPDATE account_controls SET daily_limit = cur, pending_limit = NULL, pending_from = NULL, updated_at = now()
+        WHERE account_id = account RETURNING * INTO c;
+    ELSIF new_limit IS NOT NULL AND (cur IS NULL OR new_limit < cur) THEN
+        kind := 'controls.limit_lowered';
+        UPDATE account_controls SET daily_limit = new_limit, pending_limit = NULL, pending_from = NULL, updated_at = now()
+        WHERE account_id = account RETURNING * INTO c;
+    ELSE
+        kind := 'controls.limit_raise_pending';
+        UPDATE account_controls SET daily_limit = cur, pending_limit = new_limit,
+               pending_from = now() + interval '24 hours', updated_at = now()
+        WHERE account_id = account RETURNING * INTO c;
+    END IF;
+    IF owner IS NOT NULL AND kind IS NOT NULL THEN
+        INSERT INTO notifications (client_id, kind, account_id, currency, data)
+        VALUES (owner, kind, account, cur_name,
+                jsonb_build_object('limit', new_limit, 'from', c.pending_from));
+    END IF;
+    RETURN c;
+END $$;
+
+
 -- The app role. Created without LOGIN; db.migrate sets its password.
 DO $$
 BEGIN
@@ -1343,6 +1525,13 @@ GRANT SELECT ON currencies, fx_rates, fx_positions, fx_quotes, fx_trades TO ledg
 GRANT INSERT (client_id, from_currency, to_currency, sell_amount) ON fx_quotes TO ledger_app;
 GRANT INSERT (client_id, idempotency_key, request_hash, quote_id, from_account, to_account,
               sell_transaction_id, buy_transaction_id) ON fx_trades TO ledger_app;
+
+-- Controls: the app reads them and changes them only through the two
+-- functions, so a limit raise always waits its 24 hours.
+REVOKE ALL ON account_controls FROM PUBLIC, ledger_app;
+GRANT SELECT ON account_controls TO ledger_app;
+REVOKE ALL ON FUNCTION ledger_set_frozen(bigint, boolean), ledger_set_daily_limit(bigint, bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION ledger_set_frozen(bigint, boolean), ledger_set_daily_limit(bigint, bigint) TO ledger_app;
 
 -- Periods: the app reads snapshots and may close a past period through the
 -- function, which is the only writer. It cannot write a snapshot itself.

@@ -176,9 +176,18 @@ def run_due(conn, today: date | None = None, limit: int = 10_000) -> dict:
                 counts["paused"] += 1
             else:
                 try:
-                    posted = core.transfer(conn, client=s["client_id"], key=f"schedule-{s['id']}-{due.isoformat()}",
-                                           from_account=s["from_account"], to_account=s["to_account"],
-                                           amount=s["amount"], memo=f"{s['memo'] or 'recurring payment'} ({due})")
+                    with conn.transaction():
+                        posted = core.transfer(conn, client=s["client_id"], key=f"schedule-{s['id']}-{due.isoformat()}",
+                                               from_account=s["from_account"], to_account=s["to_account"],
+                                               amount=s["amount"], memo=f"{s['memo'] or 'recurring payment'} ({due})")
+                        # Checks deferred to COMMIT would fire after this savepoint, failing the
+                        # whole run instead of this one payment; run the controls check here.
+                        try:
+                            conn.execute("SET CONSTRAINTS entries_account_controls IMMEDIATE")
+                        except errors.CheckViolation as exc:
+                            core.raise_if_blocked(exc)
+                            raise
+                        conn.execute("SET CONSTRAINTS entries_account_controls DEFERRED")
                     runs, failures = runs + 1, 0
                     result = f"{due}: paid, transaction {posted.transaction_id}"
                     counts["paid"] += 1

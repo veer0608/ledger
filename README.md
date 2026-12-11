@@ -600,6 +600,8 @@ person using a bank account expects:
 - **Notifications**: a bell with the unread count ("Received ₹12.00 in bob from
   alice: rent", "Hold #3 captured", "Recurring payment to Bob was skipped").
   Tap one to open its receipt; mark one or all read.
+- **Controls**: freeze an account, or set a daily limit, from its page. The
+  page shows what is left today and when a raised limit starts.
 
 Money never passes through a float on the page: amounts are parsed from and
 printed to strings in minor units. The key lives in `sessionStorage`, so it
@@ -667,6 +669,50 @@ arrived.
 
 `GET /notifications` returns each alert as a sentence with the unread count;
 `POST /notifications/read` marks some (`{"ids": [...]}`) or all of them read.
+
+### Account controls
+
+The owner of an account can freeze it or cap what leaves it per day, as a
+bank app lets you do when a card goes missing.
+
+- **Freeze**: nothing leaves (payments, holds, conversions, recurring
+  payments); money can still arrive. Unfreezing is instant.
+- **Daily limit**: a cap on what leaves per Indian calendar day. A hold counts
+  when it is placed, at what was captured once captured, and not at all once
+  released. Refunds do not count.
+- **Lowering is instant, raising waits 24 hours.** Someone who has taken
+  over an account raises the limit first; the delay gives the owner a day,
+  and an alert ("If this was not you, freeze the account"), to stop it.
+  Removing the limit counts as a raise. A lower limit cancels a waiting raise.
+- **What was already promised still goes through**: capturing a hold placed
+  before the freeze, refunding a payment the account received, and a
+  chargeback. That money is the payee's or the payer's, not the owner's to
+  stop.
+
+How it holds:
+
+- **Checked by the database at COMMIT**, after the payment's own entries
+  exist, for every path that moves money, and before every new hold. A
+  payment counts against the account row it has already locked, so 20
+  simultaneous payments of 100 against a limit of 1,000 give exactly 10
+  successes. Mutation-checked.
+- **The app cannot skip the wait.** It has no write on the controls table;
+  two SECURITY DEFINER functions are the only way in, and they apply the
+  24-hour rule. Mutation-checked: given UPDATE, the test raises the limit
+  directly.
+- **One frozen account does not stop the payment run.** The runner pays each
+  schedule inside its own savepoint, but a check deferred to COMMIT would
+  fire after that savepoint, at the end of the whole run. The runner fires
+  the controls check inside the savepoint, so the frozen account's payment
+  is skipped and the others are paid. Mutation-checked.
+- Seven mutations in all (limit check, freeze check, exemptions, the delay,
+  the grant, counting holds, the runner fix); each fails at least one test.
+
+| Endpoint | |
+|---|---|
+| `GET /accounts/{id}/controls` | frozen, the limit, a waiting raise, spent and left today |
+| `POST /accounts/{id}/freeze`, `/unfreeze` | owner or admin; instant |
+| `PUT /accounts/{id}/daily-limit` | `{"daily_limit": 50000}` or `null`; lower now, raise after 24 hours |
 
 ### API
 
@@ -789,8 +835,9 @@ ledger/fx.py        quotes and trades between currencies
 ledger/disputes.py  chargebacks: open into suspense, resolve once
 ledger/schedules.py saved payees and recurring payments, and their runner
 ledger/notifications.py  the alert inbox, worded
+ledger/controls.py  freeze and daily limit
 ledger/static/      the web page (one HTML file)
 ledger/bench.py     throughput: one hot account vs shards or buffers vs none
 ledger/demo.py      end-to-end run
-tests/              303 tests: core, holds, shard groups, receive buffers, currencies, payees, recurring payments, notifications, disputes, closing the books, events and the relay, API keys and ownership, raw-SQL attacks as the app role, races, API, reconciliation
+tests/              316 tests: core, holds, shard groups, receive buffers, currencies, payees, recurring payments, notifications, controls, disputes, closing the books, events and the relay, API keys and ownership, raw-SQL attacks as the app role, races, API, reconciliation
 ```

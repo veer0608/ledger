@@ -35,7 +35,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg_pool import ConnectionPool
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
-from . import core, db, disputes, fx, notifications, schedules
+from . import controls, core, db, disputes, fx, notifications, schedules
 
 # The web page, one self-contained file with no build step and nothing loaded from elsewhere.
 PAGE = Path(__file__).parent / "static" / "index.html"
@@ -133,6 +133,12 @@ class ScheduleIn(BaseModel):
     memo: Annotated[str | None, Field(max_length=500)] = None
 
 
+class LimitIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    daily_limit: Amount | None  # null removes the limit (after 24 hours, like any raise)
+
+
 class ReadIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -220,6 +226,34 @@ def create_app(pool: ConnectionPool | None = None) -> FastAPI:
     def get_account(account_id: int, who: dict = Depends(client), c=Depends(conn)):
         usable(c, who, account_id)
         return core.get_account(c, account_id)
+
+    def controller(c, who: dict, account_id: int) -> None:
+        usable(c, who, account_id)
+        if core.get_account(c, account_id)["owner_client"] != who["id"] and not who["is_admin"]:
+            raise core.Forbidden("only the account's owner can change its controls")
+
+    @app.get("/accounts/{account_id}/controls")
+    def get_controls(account_id: int, who: dict = Depends(client), c=Depends(conn)):
+        """Frozen or not, the daily limit, a raise waiting out its 24 hours, and what is left today."""
+        usable(c, who, account_id)
+        return controls.get(c, account_id)
+
+    @app.post("/accounts/{account_id}/freeze")
+    def freeze(account_id: int, who: dict = Depends(client), c=Depends(conn)):
+        """Stop money leaving the account. Money can still arrive. Takes effect at once."""
+        controller(c, who, account_id)
+        return controls.set_frozen(c, account_id, True)
+
+    @app.post("/accounts/{account_id}/unfreeze")
+    def unfreeze(account_id: int, who: dict = Depends(client), c=Depends(conn)):
+        controller(c, who, account_id)
+        return controls.set_frozen(c, account_id, False)
+
+    @app.put("/accounts/{account_id}/daily-limit")
+    def set_daily_limit(account_id: int, body: LimitIn, who: dict = Depends(client), c=Depends(conn)):
+        """Lowering is instant. Raising, or removing the limit, takes effect after 24 hours."""
+        controller(c, who, account_id)
+        return controls.set_daily_limit(c, account_id, body.daily_limit)
 
     @app.get("/accounts/{account_id}/balance")
     def get_balance_at(account_id: int, at: Annotated[AwareDatetime, Query()], who: dict = Depends(client), c=Depends(conn)):

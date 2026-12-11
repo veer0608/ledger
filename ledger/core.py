@@ -81,6 +81,25 @@ class InsufficientFunds(LedgerError):
     code = "insufficient_funds"
 
 
+class AccountFrozen(LedgerError):
+    status = 422
+    code = "account_frozen"
+
+
+class OverDailyLimit(LedgerError):
+    status = 422
+    code = "daily_limit"
+
+
+def raise_if_blocked(exc) -> None:
+    """Turn the database's account-controls refusals into ledger errors."""
+    name = exc.diag.constraint_name
+    if name == "account_frozen":
+        raise AccountFrozen(exc.diag.message_primary) from None
+    if name == "daily_limit":
+        raise OverDailyLimit(exc.diag.message_primary) from None
+
+
 class CurrencyMismatch(LedgerError):
     status = 422
     code = "currency_mismatch"
@@ -276,7 +295,8 @@ def list_accounts(conn, client: dict) -> list[dict]:
     return _cur(conn).execute(
         """SELECT a.id, a.name, a.currency, a.allow_negative, a.shard_group, a.receives_for, a.owner_client,
                   a.balance, a.held, a.balance - a.held AS available,
-                  (SELECT coalesce(sum(b.balance), 0) FROM accounts b WHERE b.receives_for = a.id) AS unswept
+                  (SELECT coalesce(sum(b.balance), 0) FROM accounts b WHERE b.receives_for = a.id) AS unswept,
+                  EXISTS (SELECT 1 FROM account_controls k WHERE k.account_id = a.id AND k.frozen_at IS NOT NULL) AS frozen
            FROM accounts a
            WHERE %(admin)s
               OR a.owner_client = %(c)s
@@ -638,6 +658,7 @@ def _post(conn, *, client: str, key: str, request_hash: str, legs: list[tuple[in
             raise InsufficientFunds("balance would go below zero") from None
         if exc.diag.constraint_name == "buffer_pays_only_its_merchant":
             raise ReceiveOnly(exc.diag.message_primary) from None
+        raise_if_blocked(exc)
         raise
     except errors.NumericValueOutOfRange:
         raise LedgerError("balance would exceed the largest representable amount") from None
@@ -750,6 +771,7 @@ def authorize(conn, *, client: str, key: str, account: int, payee: int, amount: 
     except errors.CheckViolation as exc:
         if exc.diag.constraint_name == "balance_floor":
             raise InsufficientFunds("available balance would go below zero") from None
+        raise_if_blocked(exc)
         raise
 
 
@@ -809,6 +831,7 @@ def capture(conn, *, client: str, key: str, hold_id: int, amount: int | None = N
     except errors.CheckViolation as exc:
         if exc.diag.constraint_name == "balance_floor":
             raise InsufficientFunds("available balance would go below zero") from None
+        raise_if_blocked(exc)
         raise
     return Posted(txn_id, replayed=False)
 

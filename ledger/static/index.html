@@ -66,6 +66,9 @@
   .tag { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line);
          color: var(--muted); margin-left: 6px; white-space: nowrap; }
   .tag.warn { color: var(--warn); border-color: currentColor; }
+  .tag.bad { color: var(--bad); border-color: currentColor; font-weight: 600; }
+  .control { padding: 14px 0; border-top: 1px solid var(--line); }
+  .control h4 { margin: 0 0 4px; }
   .muted { color: var(--muted); }
   .small { font-size: 13px; }
   .big { font-size: 34px; font-weight: 700; font-variant-numeric: tabular-nums; margin: 4px 0 2px; }
@@ -430,7 +433,8 @@ async function renderAccounts(flash) {
         h("td", {}, a.name, h("span", { class: "tag" }, a.currency),
           a.allow_negative ? h("span", { class: "tag", title: "A system account, allowed to go negative" }, "system") : null,
           a.receives_for ? h("span", { class: "tag", title: "Takes payments for another account" }, "receives only") : null,
-          a.held ? h("span", { class: "tag warn", title: "Money reserved by a pending hold" }, `${money(a.held, a.currency)} on hold`) : null),
+          a.held ? h("span", { class: "tag warn", title: "Money reserved by a pending hold" }, `${money(a.held, a.currency)} on hold`) : null,
+          a.frozen ? h("span", { class: "tag bad", title: "Money cannot leave this account" }, "frozen") : null),
         h("td", { class: "num" }, money(a.balance, a.currency)),
         h("td", { class: "num hide-sm muted" }, money(a.available, a.currency))))))
     : h("div", { class: "empty" }, "No accounts here yet. Open one to get started.");
@@ -453,9 +457,10 @@ const view = { id: null, entries: [], limit: 50, q: "", kind: "all" };
 async function renderAccount(id, flash) {
   if (view.id !== id) Object.assign(view, { id, limit: 50, q: "", kind: "all" });
   await loadAccounts();
-  const [{ data }, holds] = await Promise.all([
+  const [{ data }, holds, ctl] = await Promise.all([
     api("GET", `/accounts/${id}/statement?limit=${view.limit}`),
     api("GET", `/accounts/${id}/holds?status=pending`).then((r) => r.data).catch(() => []),
+    api("GET", `/accounts/${id}/controls`).then((r) => r.data).catch(() => null),
   ]);
   const a = data.account, cur = a.currency;
   view.entries = data.entries;
@@ -469,6 +474,7 @@ async function renderAccount(id, flash) {
   drawStatement(listBox);
 
   const canSend = !a.receives_for;
+  const frozen = ctl?.frozen, why = frozen ? "This account is frozen. Unfreeze it in Controls to send." : undefined;
   show(
     h("button", { class: "link", onclick: () => go("#/") }, "← All accounts"),
     flash || null,
@@ -477,14 +483,20 @@ async function renderAccount(id, flash) {
         h("div", {}, h("div", { class: "muted" }, `${a.name} · #${a.id}`), h("div", { class: "big" }, money(a.balance, cur))),
         h("span", { class: "spacer" }),
         h("div", { class: "row" },
-          canSend ? h("button", { class: "primary", onclick: () => sendDialog(a.id) }, "Send") : null,
-          canSend ? h("button", { onclick: () => convertDialog(a.id) }, "Convert") : null,
-          canSend ? h("button", { onclick: () => holdDialog(a.id) }, "Hold money") : null,
-          h("button", { onclick: () => balanceOnDialog(a) }, "Balance on a date"))),
+          canSend ? h("button", { class: "primary", disabled: frozen, title: why, onclick: () => sendDialog(a.id) }, "Send") : null,
+          canSend ? h("button", { disabled: frozen, title: why, onclick: () => convertDialog(a.id) }, "Convert") : null,
+          canSend ? h("button", { disabled: frozen, title: why, onclick: () => holdDialog(a.id) }, "Hold money") : null,
+          h("button", { onclick: () => balanceOnDialog(a) }, "Balance on a date"),
+          ctl && isMine(a.owner_client) ? h("button", { onclick: () => controlsDialog(a, ctl) }, "Controls") : null)),
+      frozen ? notice("error", "Frozen: no money can leave this account. Money can still arrive.") : null,
       h("div", { class: "facts" },
         h("span", {}, "Available ", h("b", {}, money(a.available, cur))),
         a.held ? h("span", {}, "On hold ", h("b", {}, money(a.held, cur))) : null,
         a.unswept ? h("span", { title: "Payments received but not yet swept in" }, "Arriving ", h("b", {}, money(a.unswept, cur))) : null,
+        ctl?.daily_limit != null ? h("span", { title: "What can still leave today under the daily limit" },
+          "Left today ", h("b", {}, money(ctl.left_today, cur)), ` of ${money(ctl.daily_limit, cur)}`) : null,
+        ctl?.raise_pending ? h("span", { class: "tag warn", title: "Raising a limit waits 24 hours" },
+          `limit becomes ${ctl.pending_limit == null ? "none" : money(ctl.pending_limit, cur)} ${when(ctl.pending_from)}`) : null,
         h("span", {}, a.currency))),
     holds.length ? [h("h2", {}, "Pending holds"), h("div", { class: "panel" }, h("table", {},
       h("thead", {}, h("tr", {}, h("th", {}, "Hold"), h("th", { class: "hide-sm" }, "Expires"), h("th", { class: "num" }, "Amount"), h("th", {}))),
@@ -836,6 +848,52 @@ async function releaseHold(x, a) {
   if (!confirm(`Release hold #${x.id}? ${money(x.amount, x.currency)} becomes available again and nothing is paid.`)) return;
   try { await api("POST", `/holds/${x.id}/void`); renderAccount(a.id, notice("ok", `Hold #${x.id} released.`)); }
   catch (e) { renderAccount(a.id, notice("error", e.message)); }
+}
+
+// ---------------------------------------------------------------- controls
+
+function controlsDialog(a, ctl, said) {
+  const cur = a.currency, status = h("div", {}, said ? notice("ok", said) : null);
+  const after = async (path, method, body, said) => {
+    try {
+      const { data } = await api(method, path, body);
+      renderCurrent();
+      controlsDialog(a, data, said(data));
+    } catch (e) { fail(status, e); }
+  };
+  const { input, field } = amountInput(cur, "limit");
+  const limitNow = ctl.daily_limit == null ? "No daily limit" : `${money(ctl.daily_limit, cur)} a day`;
+  openDialog(title("Controls", `${a.name} · #${a.id}`),
+    h("div", { class: "control" },
+      h("h4", {}, ctl.frozen ? "Frozen" : "Freeze this account"),
+      h("p", { class: "muted small", style: "margin:0 0 10px" }, ctl.frozen
+        ? `Frozen ${when(ctl.frozen_at)}. Payments, holds, conversions and recurring payments from it are refused. Money can still arrive.`
+        : "Lost your key or see something you did not do? Freezing stops all money leaving at once. Money can still arrive, and you can unfreeze any time."),
+      ctl.frozen
+        ? h("button", { onclick: () => after(`/accounts/${a.id}/unfreeze`, "POST", null, () => "Unfrozen. Money can leave the account again.") }, "Unfreeze")
+        : h("button", { class: "danger", onclick: () => after(`/accounts/${a.id}/freeze`, "POST", null, () => "Frozen. Nothing can leave this account now.") }, "Freeze account")),
+    h("div", { class: "control" },
+      h("h4", {}, "Daily limit"),
+      h("p", { class: "muted small", style: "margin:0 0 6px" },
+        `${limitNow}. Sent today: ${money(ctl.spent_today, cur)}. Holds count when they are placed; refunds do not count.`),
+      ctl.raise_pending ? notice("info", `Changing to ${ctl.pending_limit == null ? "no limit" : money(ctl.pending_limit, cur)} ${when(ctl.pending_from)}. Set a lower limit to cancel.`) : null,
+      h("form", { onsubmit: (ev) => {
+          ev.preventDefault();
+          let minor;
+          try { minor = parseAmount(input.value, cur); } catch (e) { return fail(status, e); }
+          after(`/accounts/${a.id}/daily-limit`, "PUT", { daily_limit: minor }, (d) => d.raise_pending
+            ? `That is a raise, so it starts ${when(d.pending_from)}. Until then the limit stays ${d.daily_limit == null ? "off" : money(d.daily_limit, cur)}.`
+            : `Done. The limit is ${money(d.daily_limit, cur)} a day, starting now.`);
+        } },
+        h("label", { for: "limit" }, "New limit per day"), field,
+        h("p", { class: "muted small" }, "Lowering a limit is instant. Raising it, or removing it, takes 24 hours, so someone who gets your key cannot raise it and empty the account."),
+        h("div", { class: "row" },
+          h("button", { class: "primary", type: "submit" }, "Set limit"),
+          ctl.daily_limit != null && !(ctl.raise_pending && ctl.pending_limit == null)
+            ? h("button", { type: "button", class: "link", onclick: () => after(`/accounts/${a.id}/daily-limit`, "PUT", { daily_limit: null },
+                (d) => `The limit comes off ${when(d.pending_from)}.`) }, "Remove limit") : null))),
+    status,
+    h("div", { class: "actions" }, h("button", { onclick: closeDialog }, "Close")));
 }
 
 // ---------------------------------------------------------------- balance on a date

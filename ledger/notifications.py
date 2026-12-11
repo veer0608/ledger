@@ -113,6 +113,15 @@ def message(n: dict, names: dict) -> str:
     if kind == "dispute.lost":
         return (f"Dispute on {txn} upheld: {amt} refunded to the payer" if merchant_side
                 else f"Dispute upheld: {amt} refunded into {me}")
+    if kind == "controls.frozen":
+        return f"{me} was frozen: no money can leave it until it is unfrozen"
+    if kind == "controls.unfrozen":
+        return f"{me} was unfrozen"
+    if kind == "controls.limit_lowered":
+        return f"Daily limit on {me} lowered to {money(d['limit'], n['currency'])}, starting now"
+    if kind == "controls.limit_raise_pending":
+        new = money(d["limit"], n["currency"]) if d.get("limit") is not None else "no limit"
+        return f"Daily limit on {me} will change to {new} in 24 hours. If this was not you, freeze the account"
     if kind == "schedule.skipped":
         return f"Recurring payment of {amt} to {_name(names, d.get('to_account'))} on {d.get('due')} was skipped: {d.get('reason')}"
     if kind == "schedule.paused":

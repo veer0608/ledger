@@ -173,5 +173,6 @@ def trade(conn, *, client: str, key: str, quote_id: int, from_account: int, to_a
             raise QuoteExpired(exc.diag.message_primary) from None
         if exc.diag.constraint_name == "balance_floor":
             raise core.InsufficientFunds("balance would go below zero") from None
+        core.raise_if_blocked(exc)
         raise
     return Traded(trade_id, replayed=False)
