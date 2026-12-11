@@ -35,7 +35,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg_pool import ConnectionPool
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
-from . import core, db, disputes, fx, schedules
+from . import core, db, disputes, fx, notifications, schedules
 
 # The web page, one self-contained file with no build step and nothing loaded from elsewhere.
 PAGE = Path(__file__).parent / "static" / "index.html"
@@ -131,6 +131,12 @@ class ScheduleIn(BaseModel):
     start_date: date
     end_date: date | None = None
     memo: Annotated[str | None, Field(max_length=500)] = None
+
+
+class ReadIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ids: list[int] | None = None  # omit to mark everything read
 
 
 class CaptureIn(BaseModel):
@@ -407,6 +413,18 @@ def create_app(pool: ConnectionPool | None = None) -> FastAPI:
         """Admin: pay what is due now. In a deployment `python -m ledger.jobs pay-schedules` does this on a timer."""
         admin(who)
         return schedules.run_due(c)
+
+    @app.get("/notifications")
+    def get_notifications(unread_only: bool = False, limit: Annotated[int, Query(ge=1, le=200)] = 50,
+                          who: dict = Depends(client), c=Depends(conn)):
+        """This key's alerts, newest first, each as a sentence, with the unread count."""
+        return notifications.inbox(c, who["id"], unread_only=unread_only, limit=limit)
+
+    @app.post("/notifications/read")
+    def read_notifications(body: ReadIn | None = None, who: dict = Depends(client), c=Depends(conn)):
+        """Mark some (ids) or all of this key's alerts read."""
+        changed = notifications.mark_read(c, who["id"], body.ids if body else None)
+        return {"marked": changed, "unread": notifications.unread_count(c, who["id"])}
 
     @app.get("/health")
     def health(c=Depends(conn)):

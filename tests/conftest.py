@@ -39,7 +39,7 @@ def pool(owner_url):
 @pytest.fixture(autouse=True)
 def clean(owner_pool):
     with owner_pool.connection() as conn:
-        conn.execute("TRUNCATE schedules, payees, disputes, dispute_suspense, fx_trades, fx_quotes, fx_rates, fx_positions, ledger_closes, outbox, entries, transactions, client_grants, accounts, api_clients RESTART IDENTITY CASCADE")
+        conn.execute("TRUNCATE notifications, schedules, payees, disputes, dispute_suspense, fx_trades, fx_quotes, fx_rates, fx_positions, ledger_closes, outbox, entries, transactions, client_grants, accounts, api_clients RESTART IDENTITY CASCADE")
     yield
 
 

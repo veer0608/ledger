@@ -597,6 +597,9 @@ person using a bank account expects:
 - **Recurring payments**: the same amount every day, week or month, with the
   next three dates shown before it is set up; pause, resume or cancel it, and
   see what its last run did.
+- **Notifications**: a bell with the unread count ("Received ₹12.00 in bob from
+  alice: rent", "Hold #3 captured", "Recurring payment to Bob was skipped").
+  Tap one to open its receipt; mark one or all read.
 
 Money never passes through a float on the page: amounts are parsed from and
 printed to strings in minor units. The key lives in `sessionStorage`, so it
@@ -641,6 +644,30 @@ number is caught before money goes to it. That is a deliberate exception to
 an account, never its balance or history, as a bank's confirmation of payee
 does.
 
+### Notifications
+
+Every account owner gets an alert for each thing that happens to their
+money, both sides of it: the sender is told it was sent, the receiver that it
+arrived.
+
+- **Written with the money.** A trigger on the event outbox writes each
+  owner's notification in the same database transaction as the payment, so a
+  rolled-back transfer leaves none and a committed one always has one.
+- **One alert per thing that happened.** A hold capture and each dispute step
+  also move money; their own hold and dispute alerts describe them, so the
+  bare payment alert is not sent as well. Mutation-checked: without that
+  rule, the hold and dispute tests see two alerts for one event.
+- **Read one by one, not "up to here".** Each notification is marked read on
+  its own. A bookmark of the newest id read would swallow a payment that got
+  its id first and committed after "mark all read"; a test makes exactly that
+  happen and checks it arrives unread.
+- **Never faked.** The app role may add only its own kinds (a recurring
+  payment skipped or paused) and cannot write a money notification, so it
+  cannot tell anyone "you were paid". Mutation-checked.
+
+`GET /notifications` returns each alert as a sentence with the unread count;
+`POST /notifications/read` marks some (`{"ids": [...]}`) or all of them read.
+
 ### API
 
 `.venv\Scripts\uvicorn ledger.api:app`, then open `/docs`. Every route except `/health` needs `Authorization: Bearer <key>`; a missing, unknown or revoked key is a 401.
@@ -657,6 +684,8 @@ does.
 | `GET /payee-check/{account_id}` | the name and currency an account is registered under |
 | `GET /schedules`, `POST /schedules` | recurring payments: `{from_account, to_account, amount, every, start_date, end_date?, memo?}` |
 | `POST /schedules/{id}/pause`, `/resume`, `/cancel` | only the client that made it |
+| `GET /notifications?unread_only=&limit=` | the key's alerts as sentences, newest first, with the unread count |
+| `POST /notifications/read` | mark `{"ids": [...]}` or, with no body, everything read |
 | `POST /admin/run-schedules` | admin: pay what is due now (a deployment runs the job instead) |
 | `GET /accounts/{id}/statement` | entries with running balance |
 | `POST /transfers` | requires `Idempotency-Key`; each side is `from_account`/`to_account` (an id) or `from_group`/`to_group` (a shard group, or a merchant with receive buffers, which can only be paid into); 201 when new, 200 plus `Idempotent-Replayed: true` on a retry, 409 for a reused key or an already-posted `external_ref` |
@@ -759,8 +788,9 @@ ledger/relay.py     delivers outbox events as signed webhooks
 ledger/fx.py        quotes and trades between currencies
 ledger/disputes.py  chargebacks: open into suspense, resolve once
 ledger/schedules.py saved payees and recurring payments, and their runner
+ledger/notifications.py  the alert inbox, worded
 ledger/static/      the web page (one HTML file)
 ledger/bench.py     throughput: one hot account vs shards or buffers vs none
 ledger/demo.py      end-to-end run
-tests/              291 tests: core, holds, shard groups, receive buffers, currencies, payees, recurring payments, disputes, closing the books, events and the relay, API keys and ownership, raw-SQL attacks as the app role, races, API, reconciliation
+tests/              303 tests: core, holds, shard groups, receive buffers, currencies, payees, recurring payments, notifications, disputes, closing the books, events and the relay, API keys and ownership, raw-SQL attacks as the app role, races, API, reconciliation
 ```

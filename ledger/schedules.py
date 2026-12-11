@@ -28,7 +28,7 @@ from datetime import date, timedelta
 
 from psycopg import errors
 
-from . import core, recon
+from . import core, notifications, recon
 
 EVERY = ("day", "week", "month")
 FAILURES_BEFORE_PAUSE = 3
@@ -188,9 +188,15 @@ def run_due(conn, today: date | None = None, limit: int = 10_000) -> dict:
                     failures += 1
                     result = f"{due}: not paid, {exc}"
                     counts["failed"] += 1
+                    alert = {"schedule_id": s["id"], "due": due.isoformat(), "to_account": s["to_account"]}
+                    notifications.add(conn, s["client_id"], "schedule.skipped", account_id=s["from_account"],
+                                      amount=-s["amount"], currency=s["currency"], data=alert | {"reason": str(exc)})
                     if failures >= FAILURES_BEFORE_PAUSE:
                         status, result = "paused", result + f"; paused after {failures} failures in a row"
                         counts["paused"] += 1
+                        notifications.add(conn, s["client_id"], "schedule.paused", account_id=s["from_account"],
+                                          amount=-s["amount"], currency=s["currency"],
+                                          data=alert | {"reason": f"{failures} payments in a row could not be made"})
             next_run = step(due, s["every"], s["anchor_day"])
             if status == "active" and s["end_date"] is not None and next_run > s["end_date"]:
                 status = "finished"

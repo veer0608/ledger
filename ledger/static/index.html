@@ -17,6 +17,7 @@
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }  /* a display rule must never un-hide something */
   body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
          background: var(--bg); color: var(--ink); }
   header { display: flex; align-items: center; gap: 16px; padding: 14px 24px; background: var(--panel);
@@ -24,6 +25,16 @@
   header .brand { font-weight: 700; font-size: 18px; letter-spacing: .2px; }
   header .who { margin-left: auto; color: var(--muted); font-size: 14px; }
   nav { display: flex; gap: 4px; }
+  .bell { position: relative; padding: 6px 10px; }
+  .bell .count { position: absolute; top: -6px; right: -6px; min-width: 20px; height: 20px; padding: 0 6px;
+                 border-radius: 999px; background: var(--bad); color: #fff; font-size: 12px; font-weight: 700;
+                 line-height: 20px; text-align: center; }
+  .alerts { margin: 12px -24px 0; max-height: 60vh; overflow-y: auto; }
+  .alert { display: flex; gap: 12px; padding: 12px 24px; border-top: 1px solid var(--line); cursor: pointer; }
+  .alert:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+  .alert .dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 8px; flex: none; background: transparent; }
+  .alert.unread .dot { background: var(--accent); }
+  .alert.unread .text { font-weight: 600; }
   nav a { color: var(--muted); text-decoration: none; padding: 6px 10px; border-radius: 8px; font-weight: 600; font-size: 14px; }
   nav a.here { color: var(--ink); background: color-mix(in srgb, var(--accent) 12%, transparent); }
   .check { display: flex; gap: 8px; } .check input { flex: 1; }
@@ -105,6 +116,7 @@
   <span class="brand">ledger</span>
   <nav id="nav" hidden><a href="#/">Accounts</a><a href="#/payees">Payees</a><a href="#/recurring">Recurring</a></nav>
   <span class="who" id="who"></span>
+  <button class="bell" id="bell" hidden aria-label="Notifications" title="Notifications">&#128276;<span class="count" id="bell-count" hidden></span></button>
   <button class="link" id="signout" hidden>Sign out</button>
 </header>
 <main id="app"></main>
@@ -307,6 +319,59 @@ const NEW_PAYEE_WARNING = "This payee was added in the last day. Most payment fr
 const FIRST_TIME_WARNING = "You have not paid this account before. Check the name it is registered under is who you mean to pay: a payment to the wrong account can only be refunded by its owner.";
 const payeeWarning = (who) => who.newPayee ? notice("error", who.newPayee === "first" ? FIRST_TIME_WARNING : NEW_PAYEE_WARNING) : null;
 
+// ---------------------------------------------------------------- notifications
+
+const bell = document.getElementById("bell"), bellCount = document.getElementById("bell-count");
+function setUnread(n) {
+  bellCount.hidden = !n;
+  bellCount.textContent = n > 99 ? "99+" : String(n);
+  bell.setAttribute("aria-label", n ? `Notifications, ${n} unread` : "Notifications");
+}
+async function refreshBell() {
+  if (!state.me) return;
+  try { setUnread((await api("GET", "/notifications?unread_only=true&limit=1")).data.unread); } catch { /* next tick */ }
+}
+setInterval(refreshBell, 20000);
+
+function ago(iso) {
+  const s = (Date.now() - new Date(iso)) / 1000;
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return when(iso);
+}
+
+async function openAlerts() {
+  let data;
+  try { data = (await api("GET", "/notifications?limit=50")).data; }
+  catch (e) { return openDialog(title("Notifications"), notice("error", e.message)); }
+  setUnread(data.unread);
+  const list = data.notifications;
+  const markAll = h("button", { disabled: !data.unread, onclick: async () => {
+    const { data: r } = await api("POST", "/notifications/read");
+    setUnread(r.unread); openAlerts();
+  } }, "Mark all read");
+  openDialog(
+    h("div", { class: "row" }, h("h3", { id: "dlg-title" }, "Notifications"), h("span", { class: "spacer" }), markAll),
+    list.length ? h("div", { class: "alerts" }, list.map((n) => h("div", {
+        class: `alert${n.read_at ? "" : " unread"}`, tabindex: "0", role: "button",
+        onclick: () => openAlert(n), onkeydown: (e) => e.key === "Enter" && openAlert(n) },
+      h("span", { class: "dot" }),
+      h("div", {}, h("div", { class: "text" }, n.message), h("div", { class: "small muted" }, ago(n.created_at))))))
+    : h("div", { class: "empty" }, "Nothing yet. Payments in and out of your accounts will show up here."),
+    h("div", { class: "actions" }, h("button", { class: "primary", onclick: closeDialog }, "Close")));
+}
+
+async function openAlert(n) {
+  if (!n.read_at) { try { setUnread((await api("POST", "/notifications/read", { ids: [n.id] })).data.unread); } catch {} }
+  const d = n.data;
+  if (d.transaction_id) return receiptDialog(d.transaction_id);
+  closeDialog();
+  if (n.kind.startsWith("schedule.")) return go("#/recurring");
+  if (n.account_id) return go(`#/account/${n.account_id}`);
+}
+bell.addEventListener("click", openAlerts);
+
 // ---------------------------------------------------------------- sign in
 
 function signOut(message) {
@@ -316,6 +381,8 @@ function signOut(message) {
   document.getElementById("who").textContent = "";
   document.getElementById("signout").hidden = true;
   document.getElementById("nav").hidden = true;
+  bell.hidden = true;
+  setUnread(0);
   renderSignIn(message);
 }
 
@@ -339,6 +406,8 @@ async function start() {
   state.me = (await api("GET", "/me")).data;
   await loadPayees();
   document.getElementById("nav").hidden = false;
+  bell.hidden = false;
+  refreshBell();
   document.getElementById("who").textContent = `Signed in as ${state.me.client_id}${state.me.is_admin ? " (admin)" : ""}`;
   document.getElementById("signout").hidden = false;
   route();
@@ -1020,6 +1089,7 @@ function reviewRecurring(r) {
 
 function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
 function renderCurrent() {
+  refreshBell();
   const m = location.hash.match(/^#\/account\/(\d+)$/);
   for (const a of document.querySelectorAll("nav a"))
     a.classList.toggle("here", a.getAttribute("href") === (m ? "#/" : location.hash || "#/"));

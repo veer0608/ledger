@@ -703,6 +703,118 @@ CREATE TRIGGER schedules_guard
     FOR EACH ROW EXECUTE FUNCTION ledger_schedule_guard();
 
 
+-- ----------------------------------------------------------- notifications
+-- An inbox per client: one row per client per account touched by an event,
+-- for the client that owns the account. The money notifications are written
+-- by a trigger on the outbox, so in the same database transaction as the
+-- money: a rolled-back transfer leaves none, a committed one always has one.
+-- Each row is read or unread on its own, rather than "read up to id N",
+-- because ids are assigned before commit and a late-committing payment would
+-- otherwise be marked read without ever being shown.
+--
+-- The app role may add only its own kinds (a recurring payment skipped or
+-- paused); it cannot write a money notification, so it cannot fake
+-- "you were paid".
+CREATE TABLE IF NOT EXISTS notifications (
+    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    client_id  text        NOT NULL REFERENCES api_clients (id),
+    event_id   bigint      REFERENCES outbox (id),
+    kind       text        NOT NULL CHECK (length(kind) BETWEEN 1 AND 60),
+    account_id bigint      REFERENCES accounts (id),
+    amount     bigint,     -- signed, as seen from account_id
+    currency   char(3),
+    data       jsonb       NOT NULL DEFAULT '{}',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    read_at    timestamptz,
+    UNIQUE (client_id, event_id, account_id)
+);
+CREATE INDEX IF NOT EXISTS notifications_inbox_idx ON notifications (client_id, id DESC);
+CREATE INDEX IF NOT EXISTS notifications_unread_idx ON notifications (client_id) WHERE read_at IS NULL;
+
+
+CREATE OR REPLACE FUNCTION ledger_notify() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE
+    p jsonb := NEW.payload;
+BEGIN
+    -- One alert per thing that happened: a capture or a dispute step also moves
+    -- money, and its own hold or dispute event describes it better than the
+    -- bare payment would.
+    IF NEW.event_type LIKE 'transaction.%'
+       AND (EXISTS (SELECT 1 FROM holds WHERE capture_transaction_id = NEW.subject_id)
+            OR EXISTS (SELECT 1 FROM disputes WHERE NEW.subject_id IN (open_transaction_id, close_transaction_id))) THEN
+        RETURN NULL;
+    END IF;
+    IF NEW.event_type LIKE 'transaction.%' AND p ? 'entries' THEN
+        INSERT INTO notifications (client_id, event_id, kind, account_id, amount, currency, data)
+        SELECT a.owner_client, NEW.id, NEW.event_type, a.id, (e ->> 'amount')::bigint, p ->> 'currency',
+               jsonb_build_object(
+                   'transaction_id', NEW.subject_id, 'memo', p -> 'memo', 'reverses_id', p -> 'reverses_id',
+                   'others', (SELECT coalesce(jsonb_agg((x ->> 'account_id')::bigint), '[]')
+                              FROM jsonb_array_elements(p -> 'entries') x
+                              WHERE (x ->> 'account_id')::bigint <> a.id))
+        FROM jsonb_array_elements(p -> 'entries') e
+        JOIN accounts a ON a.id = (e ->> 'account_id')::bigint
+        WHERE a.owner_client IS NOT NULL
+        ON CONFLICT DO NOTHING;
+    ELSIF NEW.event_type LIKE 'hold.%' AND p ? 'account_id' THEN
+        INSERT INTO notifications (client_id, event_id, kind, account_id, amount, currency, data)
+        SELECT a.owner_client, NEW.id, NEW.event_type, a.id,
+               CASE WHEN a.id = (p ->> 'account_id')::bigint THEN -(p ->> 'amount')::bigint ELSE (p ->> 'amount')::bigint END,
+               p ->> 'currency',
+               jsonb_build_object('hold_id', NEW.subject_id, 'payer', (p ->> 'account_id')::bigint,
+                                  'payee', (p ->> 'payee_id')::bigint, 'captured_amount', p -> 'captured_amount',
+                                  'expires_at', p -> 'expires_at')
+        FROM accounts a
+        WHERE a.id IN ((p ->> 'account_id')::bigint, (p ->> 'payee_id')::bigint) AND a.owner_client IS NOT NULL
+        ON CONFLICT DO NOTHING;
+    ELSIF NEW.event_type LIKE 'dispute.%' AND p ? 'payer_account' THEN
+        INSERT INTO notifications (client_id, event_id, kind, account_id, amount, currency, data)
+        SELECT a.owner_client, NEW.id, NEW.event_type, a.id, (p ->> 'amount')::bigint, p ->> 'currency',
+               jsonb_build_object('dispute_id', NEW.subject_id, 'transaction_id', p -> 'transaction_id',
+                                  'payer', (p ->> 'payer_account')::bigint, 'merchant', (p ->> 'merchant_account')::bigint,
+                                  'reason', p -> 'reason')
+        FROM accounts a
+        WHERE a.id IN ((p ->> 'payer_account')::bigint, (p ->> 'merchant_account')::bigint)
+          AND a.owner_client IS NOT NULL
+        ON CONFLICT DO NOTHING;
+    END IF;
+    RETURN NULL;
+END $$;
+
+DROP TRIGGER IF EXISTS outbox_notify ON outbox;
+CREATE TRIGGER outbox_notify
+    AFTER INSERT ON outbox
+    FOR EACH ROW EXECUTE FUNCTION ledger_notify();
+
+
+-- Who may write what. Rows the trigger writes run as the owner; a row the app
+-- role inserts directly must be one of its own kinds, with no event behind it.
+-- After that, only read_at moves, once.
+CREATE OR REPLACE FUNCTION ledger_notification_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF current_user = 'ledger_app' AND (NEW.event_id IS NOT NULL OR NEW.kind NOT LIKE 'schedule.%') THEN
+            RAISE EXCEPTION 'the app may only add schedule notifications; money notifications come from the ledger'
+                USING ERRCODE = 'insufficient_privilege';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;  -- the owner may prune old notifications; the app has no DELETE grant
+    END IF;
+    IF OLD.read_at IS NOT NULL OR NEW.read_at IS NULL THEN
+        RAISE EXCEPTION 'notification % can only go from unread to read, once', OLD.id USING ERRCODE = 'restrict_violation';
+    END IF;
+    RETURN NEW;
+END $$;
+
+DROP TRIGGER IF EXISTS notifications_guard ON notifications;
+CREATE TRIGGER notifications_guard
+    BEFORE INSERT OR UPDATE OR DELETE ON notifications
+    FOR EACH ROW EXECUTE FUNCTION ledger_notification_guard();
+
+
 -- ---------------------------------------------------------------- disputes
 -- A dispute (a chargeback) challenges a payment after it settled. Opening one
 -- moves the disputed amount out of the merchant into a suspense account for
@@ -1198,6 +1310,13 @@ REVOKE ALL ON outbox, ledger_missing_events FROM PUBLIC, ledger_app;
 GRANT SELECT ON outbox, ledger_missing_events TO ledger_app;
 GRANT UPDATE (attempts, next_attempt_at, delivered_at, dead_at, last_error) ON outbox TO ledger_app;
 
+-- Notifications: read your own, mark them read, add schedule ones. The trigger
+-- writes the rest.
+REVOKE ALL ON notifications FROM PUBLIC, ledger_app;
+GRANT SELECT ON notifications TO ledger_app;
+GRANT INSERT (client_id, kind, account_id, amount, currency, data) ON notifications TO ledger_app;
+GRANT UPDATE (read_at) ON notifications TO ledger_app;
+
 -- Payees are the client's address book. Schedules are made by the app and
 -- then only move forward (next run, counts, status); the guard holds the rest.
 REVOKE ALL ON payees, schedules FROM PUBLIC, ledger_app;
@@ -1231,6 +1350,6 @@ REVOKE ALL ON ledger_closes, balance_snapshots, ledger_snapshot_drift FROM PUBLI
 GRANT SELECT ON ledger_closes, balance_snapshots, ledger_snapshot_drift TO ledger_app;
 
 REVOKE ALL ON FUNCTION ledger_apply_entry(), ledger_hold_apply(), ledger_lock_accounts(bigint[]),
-    ledger_emit_transaction(), ledger_emit_hold(), ledger_emit_dispute(), ledger_close_period(timestamptz) FROM PUBLIC;
+    ledger_emit_transaction(), ledger_emit_hold(), ledger_emit_dispute(), ledger_notify(), ledger_close_period(timestamptz) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION ledger_close_period(timestamptz) TO ledger_app;
 GRANT EXECUTE ON FUNCTION ledger_lock_accounts(bigint[]) TO ledger_app;
