@@ -91,6 +91,11 @@ class OverDailyLimit(LedgerError):
     code = "daily_limit"
 
 
+class NeedsApproval(LedgerError):
+    status = 422
+    code = "needs_approval"
+
+
 def raise_if_blocked(exc) -> None:
     """Turn the database's account-controls refusals into ledger errors."""
     name = exc.diag.constraint_name
@@ -98,6 +103,8 @@ def raise_if_blocked(exc) -> None:
         raise AccountFrozen(exc.diag.message_primary) from None
     if name == "daily_limit":
         raise OverDailyLimit(exc.diag.message_primary) from None
+    if name == "needs_approval":
+        raise NeedsApproval(exc.diag.message_primary) from None
 
 
 class CurrencyMismatch(LedgerError):

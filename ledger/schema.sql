@@ -756,6 +756,11 @@ BEGIN
         FROM jsonb_array_elements(p -> 'entries') e
         JOIN accounts a ON a.id = (e ->> 'account_id')::bigint
         WHERE a.owner_client IS NOT NULL
+          -- The maker of an approved payment request hears "approved, it is
+          -- paid" from the request instead (one alert per thing that happened).
+          AND NOT EXISTS (SELECT 1 FROM payment_requests r
+                          WHERE r.transaction_id = NEW.subject_id AND r.client_id = a.owner_client
+                            AND r.from_account = a.id)
         ON CONFLICT DO NOTHING;
     ELSIF NEW.event_type LIKE 'hold.%' AND p ? 'account_id' THEN
         INSERT INTO notifications (client_id, event_id, kind, account_id, amount, currency, data)
@@ -1360,6 +1365,7 @@ CREATE OR REPLACE FUNCTION ledger_controls_on_entry() RETURNS trigger LANGUAGE p
 BEGIN
     IF NEW.amount < 0 AND NOT ledger_control_exempt(NEW.transaction_id) THEN
         PERFORM ledger_check_controls(NEW.account_id, 0, NEW.transaction_id);
+        PERFORM ledger_check_approval(NEW.account_id, NEW.transaction_id);  -- two-person approval, below
     END IF;
     RETURN NULL;
 END $$;
@@ -1370,8 +1376,15 @@ CREATE CONSTRAINT TRIGGER entries_account_controls
     FOR EACH ROW EXECUTE FUNCTION ledger_controls_on_entry();
 
 CREATE OR REPLACE FUNCTION ledger_controls_on_hold() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    c account_controls;
 BEGIN
     PERFORM ledger_check_controls(NEW.account_id, NEW.amount, NULL);
+    SELECT * INTO c FROM account_controls WHERE account_id = NEW.account_id;
+    IF ledger_effective_threshold(c) <= NEW.amount THEN  -- two-person approval, below
+        RAISE EXCEPTION 'needs approval: a hold this large on account % needs a second person; make a payment request',
+            NEW.account_id USING ERRCODE = 'check_violation', CONSTRAINT = 'needs_approval';
+    END IF;
     RETURN NEW;
 END $$;
 
@@ -1449,6 +1462,180 @@ BEGIN
     END IF;
     RETURN c;
 END $$;
+
+
+-- ------------------------------------------------------ two-person approval
+-- An owner can require a second person for any payment of THRESHOLD or more
+-- from an account. Such a payment is first a request; it is paid only when a
+-- different client approves it, and the approval and the payment are one
+-- transaction. At COMMIT, any debit of THRESHOLD or more must belong to the
+-- transaction of an approved request for exactly that account and amount,
+-- approved by someone other than the maker. Holds of THRESHOLD or more are
+-- refused outright. Exempt, as for the other controls: reversals, hold
+-- captures, dispute steps.
+--
+-- Like the daily limit, lowering the threshold (stricter) is instant and
+-- raising or removing it waits 24 hours.
+ALTER TABLE account_controls ADD COLUMN IF NOT EXISTS approval_threshold bigint CHECK (approval_threshold > 0);
+ALTER TABLE account_controls ADD COLUMN IF NOT EXISTS pending_threshold bigint CHECK (pending_threshold > 0);
+ALTER TABLE account_controls ADD COLUMN IF NOT EXISTS threshold_from timestamptz;
+
+CREATE OR REPLACE FUNCTION ledger_effective_threshold(c account_controls) RETURNS bigint LANGUAGE sql STABLE AS $$
+    SELECT CASE WHEN c.threshold_from IS NOT NULL AND c.threshold_from <= now() THEN c.pending_threshold
+                ELSE c.approval_threshold END
+$$;
+
+CREATE TABLE IF NOT EXISTS payment_requests (
+    id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    client_id       text        NOT NULL REFERENCES api_clients (id),   -- the maker
+    idempotency_key text        NOT NULL CHECK (length(idempotency_key) BETWEEN 1 AND 255),
+    request_hash    text        NOT NULL,
+    from_account    bigint      NOT NULL,
+    to_account      bigint      NOT NULL,
+    currency        char(3)     NOT NULL,
+    amount          bigint      NOT NULL CHECK (amount > 0),
+    memo            text        CHECK (length(memo) <= 500),
+    status          text        NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'approved', 'rejected', 'cancelled')),
+    decided_by      text        REFERENCES api_clients (id),
+    transaction_id  bigint      UNIQUE REFERENCES transactions (id),     -- paid at most once
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    expires_at      timestamptz NOT NULL DEFAULT now() + interval '7 days',
+    decided_at      timestamptz,
+    UNIQUE (client_id, idempotency_key),
+    FOREIGN KEY (from_account, currency) REFERENCES accounts (id, currency),
+    FOREIGN KEY (to_account, currency)   REFERENCES accounts (id, currency),
+    CHECK (from_account <> to_account),
+    CHECK ((status = 'pending') = (decided_at IS NULL AND decided_by IS NULL)),
+    CHECK ((status = 'approved') = (transaction_id IS NOT NULL)),
+    -- The maker may cancel their own request; nobody approves their own.
+    CONSTRAINT approver_is_not_maker CHECK (status <> 'approved' OR decided_by <> client_id),
+    CHECK (status <> 'rejected' OR decided_by <> client_id),
+    CHECK (status <> 'cancelled' OR decided_by = client_id)
+);
+CREATE INDEX IF NOT EXISTS payment_requests_pending_idx ON payment_requests (from_account) WHERE status = 'pending';
+
+-- A request is decided once, while it is live, and never changes after.
+CREATE OR REPLACE FUNCTION ledger_request_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.status <> 'pending' THEN
+        RAISE EXCEPTION 'payment request % is already %', OLD.id, OLD.status
+            USING ERRCODE = 'restrict_violation', CONSTRAINT = 'request_decided_once';
+    END IF;
+    IF (NEW.client_id, NEW.idempotency_key, NEW.request_hash, NEW.from_account, NEW.to_account, NEW.currency,
+        NEW.amount, NEW.memo, NEW.created_at, NEW.expires_at)
+       IS DISTINCT FROM
+       (OLD.client_id, OLD.idempotency_key, OLD.request_hash, OLD.from_account, OLD.to_account, OLD.currency,
+        OLD.amount, OLD.memo, OLD.created_at, OLD.expires_at) THEN
+        RAISE EXCEPTION 'a payment request cannot be edited, only decided'
+            USING ERRCODE = 'restrict_violation', CONSTRAINT = 'request_decided_once';
+    END IF;
+    IF NEW.status = 'approved' AND OLD.expires_at <= now() THEN
+        RAISE EXCEPTION 'payment request % expired at %', OLD.id, OLD.expires_at
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'request_expired';
+    END IF;
+    IF NEW.status <> 'pending' THEN
+        NEW.decided_at := now();
+    END IF;
+    RETURN NEW;
+END $$;
+
+DROP TRIGGER IF EXISTS payment_requests_guard ON payment_requests;
+CREATE TRIGGER payment_requests_guard BEFORE UPDATE ON payment_requests
+    FOR EACH ROW EXECUTE FUNCTION ledger_request_guard();
+
+CREATE OR REPLACE FUNCTION ledger_check_approval(account bigint, txn bigint) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+    c account_controls;
+    bar bigint;
+    debit bigint;
+    cur text;
+    e int;
+BEGIN
+    SELECT * INTO c FROM account_controls WHERE account_id = account;
+    bar := ledger_effective_threshold(c);
+    IF bar IS NULL THEN
+        RETURN;
+    END IF;
+    debit := coalesce((SELECT -sum(amount) FROM entries WHERE transaction_id = txn AND account_id = account AND amount < 0), 0);
+    IF debit < bar OR EXISTS (
+        SELECT 1 FROM payment_requests r
+        WHERE r.transaction_id = txn AND r.status = 'approved' AND r.from_account = account
+          AND r.amount = debit AND r.decided_by <> r.client_id) THEN
+        RETURN;
+    END IF;
+    SELECT a.currency, k.exponent INTO cur, e FROM accounts a JOIN currencies k ON k.code = a.currency WHERE a.id = account;
+    RAISE EXCEPTION 'needs approval: payments of % % or more from account % need a second person to approve them',
+        cur, round(bar::numeric / 10::numeric ^ e, e), account
+        USING ERRCODE = 'check_violation', CONSTRAINT = 'needs_approval';
+END $$;
+
+CREATE OR REPLACE FUNCTION ledger_set_approval_threshold(account bigint, new_bar bigint) RETURNS account_controls
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE
+    c account_controls;
+    cur bigint;
+    owner text;
+    cur_name text;
+    kind text;
+BEGIN
+    SELECT owner_client, currency INTO owner, cur_name FROM accounts WHERE id = account;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'account % not found', account USING ERRCODE = 'no_data_found';
+    END IF;
+    IF new_bar IS NOT NULL AND new_bar <= 0 THEN
+        RAISE EXCEPTION 'an approval threshold must be more than zero' USING ERRCODE = 'check_violation',
+            CONSTRAINT = 'account_controls_approval_threshold_check';
+    END IF;
+    INSERT INTO account_controls (account_id) VALUES (account) ON CONFLICT DO NOTHING;
+    SELECT * INTO c FROM account_controls WHERE account_id = account FOR UPDATE;
+    cur := ledger_effective_threshold(c);
+    IF new_bar IS NOT DISTINCT FROM cur THEN
+        kind := NULL;
+        UPDATE account_controls SET approval_threshold = cur, pending_threshold = NULL, threshold_from = NULL,
+               updated_at = now() WHERE account_id = account RETURNING * INTO c;
+    ELSIF new_bar IS NOT NULL AND (cur IS NULL OR new_bar < cur) THEN
+        kind := 'controls.approval_tightened';  -- more payments need a second person: safe, so now
+        UPDATE account_controls SET approval_threshold = new_bar, pending_threshold = NULL, threshold_from = NULL,
+               updated_at = now() WHERE account_id = account RETURNING * INTO c;
+    ELSE
+        kind := 'controls.approval_loosen_pending';
+        UPDATE account_controls SET approval_threshold = cur, pending_threshold = new_bar,
+               threshold_from = now() + interval '24 hours', updated_at = now()
+        WHERE account_id = account RETURNING * INTO c;
+    END IF;
+    IF owner IS NOT NULL AND kind IS NOT NULL THEN
+        INSERT INTO notifications (client_id, kind, account_id, currency, data)
+        VALUES (owner, kind, account, cur_name, jsonb_build_object('threshold', new_bar, 'from', c.threshold_from));
+    END IF;
+    RETURN c;
+END $$;
+
+-- Tell the people involved: everyone who may approve when a request is made
+-- (the owner and grantees of the paying account, not the maker), and the
+-- maker when someone else decides it.
+CREATE OR REPLACE FUNCTION ledger_notify_request() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE
+    d jsonb := jsonb_build_object('request_id', NEW.id, 'maker', NEW.client_id, 'decided_by', NEW.decided_by,
+                                  'to_account', NEW.to_account, 'memo', NEW.memo, 'transaction_id', NEW.transaction_id);
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        INSERT INTO notifications (client_id, kind, account_id, amount, currency, data)
+        SELECT who, 'approval.requested', NEW.from_account, -NEW.amount, NEW.currency, d
+        FROM (SELECT owner_client AS who FROM accounts WHERE id = NEW.from_account AND owner_client IS NOT NULL
+              UNION SELECT client_id FROM client_grants WHERE account_id = NEW.from_account) people
+        WHERE who <> NEW.client_id;
+    ELSIF NEW.status IN ('approved', 'rejected') THEN
+        INSERT INTO notifications (client_id, kind, account_id, amount, currency, data)
+        VALUES (NEW.client_id, 'approval.' || NEW.status, NEW.from_account, -NEW.amount, NEW.currency, d);
+    END IF;
+    RETURN NULL;
+END $$;
+
+DROP TRIGGER IF EXISTS payment_requests_notify ON payment_requests;
+CREATE TRIGGER payment_requests_notify AFTER INSERT OR UPDATE ON payment_requests
+    FOR EACH ROW EXECUTE FUNCTION ledger_notify_request();
 
 
 -- The app role. Created without LOGIN; db.migrate sets its password.
@@ -1532,6 +1719,17 @@ REVOKE ALL ON account_controls FROM PUBLIC, ledger_app;
 GRANT SELECT ON account_controls TO ledger_app;
 REVOKE ALL ON FUNCTION ledger_set_frozen(bigint, boolean), ledger_set_daily_limit(bigint, bigint) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION ledger_set_frozen(bigint, boolean), ledger_set_daily_limit(bigint, bigint) TO ledger_app;
+
+-- Payment requests: the app files them (pending, with the default expiry)
+-- and decides them through three columns; the guard and the CHECKs decide
+-- what is legal, and the COMMIT check decides what may be paid.
+REVOKE ALL ON payment_requests FROM PUBLIC, ledger_app;
+GRANT SELECT ON payment_requests TO ledger_app;
+GRANT INSERT (client_id, idempotency_key, request_hash, from_account, to_account, currency, amount, memo)
+    ON payment_requests TO ledger_app;
+GRANT UPDATE (status, decided_by, transaction_id) ON payment_requests TO ledger_app;
+REVOKE ALL ON FUNCTION ledger_set_approval_threshold(bigint, bigint), ledger_notify_request() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION ledger_set_approval_threshold(bigint, bigint) TO ledger_app;
 
 -- Periods: the app reads snapshots and may close a past period through the
 -- function, which is the only writer. It cannot write a snapshot itself.

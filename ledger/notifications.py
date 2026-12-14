@@ -122,6 +122,18 @@ def message(n: dict, names: dict) -> str:
     if kind == "controls.limit_raise_pending":
         new = money(d["limit"], n["currency"]) if d.get("limit") is not None else "no limit"
         return f"Daily limit on {me} will change to {new} in 24 hours. If this was not you, freeze the account"
+    if kind == "controls.approval_tightened":
+        return f"Payments of {money(d['threshold'], n['currency'])} or more from {me} now need a second person's approval"
+    if kind == "controls.approval_loosen_pending":
+        new = f"{money(d['threshold'], n['currency'])} or more" if d.get("threshold") is not None else "no payments"
+        return (f"In 24 hours, {new} from {me} will need a second approval. "
+                "If this was not you, freeze the account")
+    if kind == "approval.requested":
+        return f"{d.get('maker')} asks to pay {amt} from {me} to {_name(names, d.get('to_account'))}{memo}: approve or reject it"
+    if kind == "approval.approved":
+        return f"{d.get('decided_by')} approved your payment of {amt} from {me} to {_name(names, d.get('to_account'))}; it is paid"
+    if kind == "approval.rejected":
+        return f"{d.get('decided_by')} rejected your payment of {amt} from {me} to {_name(names, d.get('to_account'))}"
     if kind == "schedule.skipped":
         return f"Recurring payment of {amt} to {_name(names, d.get('to_account'))} on {d.get('due')} was skipped: {d.get('reason')}"
     if kind == "schedule.paused":

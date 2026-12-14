@@ -602,6 +602,9 @@ person using a bank account expects:
   Tap one to open its receipt; mark one or all read.
 - **Controls**: freeze an account, or set a daily limit, from its page. The
   page shows what is left today and when a raised limit starts.
+- **Approvals**: on an account with a second-approval rule, a large payment
+  becomes a request; someone else approves or rejects it on the Approvals
+  screen.
 
 Money never passes through a float on the page: amounts are parsed from and
 printed to strings in minor units. The key lives in `sessionStorage`, so it
@@ -712,7 +715,50 @@ How it holds:
 |---|---|
 | `GET /accounts/{id}/controls` | frozen, the limit, a waiting raise, spent and left today |
 | `POST /accounts/{id}/freeze`, `/unfreeze` | owner or admin; instant |
+| `PUT /accounts/{id}/approval-threshold` | `{"approval_threshold": 100000}` or `null`; stricter now, looser after 24 hours |
 | `PUT /accounts/{id}/daily-limit` | `{"daily_limit": 50000}` or `null`; lower now, raise after 24 hours |
+
+### Two-person approval
+
+An owner can require a second person for any payment of a set amount or more
+from an account, as company bank accounts do. Such a payment is first a
+request; it is paid only when someone else who may use the account approves
+it, and the approval and the payment are one database transaction.
+
+- **The database decides what may be paid.** At COMMIT, a debit at or over
+  the threshold must belong to an approved request for exactly that account
+  and amount, decided by a client other than the maker. A hold that large is
+  refused outright. Mutation-checked: without the check, a direct payment
+  over the threshold goes through, and without the amount match an approval
+  for 5,000 carries a payment of 9,000.
+- **Nobody approves their own.** The API refuses it, and a CHECK on the row
+  refuses it again if the API did not. Mutation-checked.
+- **Paid at most once.** Eight approvers clicking at once give one payment
+  and seven "already approved" answers. A decided request never changes,
+  enforced by a trigger, and the app cannot file a request that is already
+  approved, because it has no grant on the status column at insert.
+  Mutation-checked.
+- **A failed payment leaves it waiting.** If the account is short of money,
+  frozen or over its daily limit when someone approves, nothing changes and
+  the request stays pending. Requests expire after 7 days.
+- **Stricter now, looser in a day**, as for the daily limit: lowering the
+  threshold is instant, raising or removing it waits 24 hours and alerts the
+  owner.
+- **Alerts**: everyone who may approve is told when a request is made, and
+  the maker when it is decided. For the maker, "approved, it is paid"
+  replaces the bare "sent" alert, so one payment is one alert.
+
+Known limit: the threshold is per payment, so several payments just under it
+are not caught; the daily limit is the control for that. Who is the maker and
+who the approver comes from the API key, which the app checks, as it does for
+every other request.
+
+| Endpoint | |
+|---|---|
+| `POST /payment-requests` | `{from_account, to_account, amount, memo}` with an Idempotency-Key |
+| `GET /payment-requests?status=` | requests this key made or may decide, waiting first, with `can_decide` and `can_cancel` |
+| `POST /payment-requests/{id}/approve` | pay it; not your own; 409 if already decided or expired |
+| `POST /payment-requests/{id}/reject`, `/cancel` | reject (not your own) or withdraw (only your own) |
 
 ### API
 
@@ -835,9 +881,10 @@ ledger/fx.py        quotes and trades between currencies
 ledger/disputes.py  chargebacks: open into suspense, resolve once
 ledger/schedules.py saved payees and recurring payments, and their runner
 ledger/notifications.py  the alert inbox, worded
-ledger/controls.py  freeze and daily limit
+ledger/controls.py  freeze, daily limit and approval threshold
+ledger/approvals.py  payment requests and their decisions
 ledger/static/      the web page (one HTML file)
 ledger/bench.py     throughput: one hot account vs shards or buffers vs none
 ledger/demo.py      end-to-end run
-tests/              316 tests: core, holds, shard groups, receive buffers, currencies, payees, recurring payments, notifications, controls, disputes, closing the books, events and the relay, API keys and ownership, raw-SQL attacks as the app role, races, API, reconciliation
+tests/              329 tests: core, holds, shard groups, receive buffers, currencies, payees, recurring payments, notifications, controls, approvals, disputes, closing the books, events and the relay, API keys and ownership, raw-SQL attacks as the app role, races, API, reconciliation
 ```

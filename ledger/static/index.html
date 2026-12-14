@@ -117,7 +117,7 @@
 <body>
 <header>
   <span class="brand">ledger</span>
-  <nav id="nav" hidden><a href="#/">Accounts</a><a href="#/payees">Payees</a><a href="#/recurring">Recurring</a></nav>
+  <nav id="nav" hidden><a href="#/">Accounts</a><a href="#/payees">Payees</a><a href="#/recurring">Recurring</a><a href="#/approvals">Approvals</a></nav>
   <span class="who" id="who"></span>
   <button class="bell" id="bell" hidden aria-label="Notifications" title="Notifications">&#128276;<span class="count" id="bell-count" hidden></span></button>
   <button class="link" id="signout" hidden>Sign out</button>
@@ -216,7 +216,9 @@ async function api(method, path, body, idempotencyKey) {
     const detail = Array.isArray(data.detail) ? data.detail.map((d) => d.msg).join("; ") : data.detail;
     let msg = FRIENDLY[data.error] || detail || `Something went wrong (HTTP ${res.status}).`;
     if (data.error === "bad_request" && /no rate/.test(detail || "")) msg = "No exchange rate is set for those currencies yet.";
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.code = data.error;
+    throw err;
   }
   return { data, replayed: res.headers.get("Idempotent-Replayed") === "true" };
 }
@@ -229,7 +231,9 @@ function openDialog(...content) {
   if (!dlg.open) dlg.showModal();
 }
 function closeDialog() { if (dlg.open) dlg.close(); }
-dlg.addEventListener("close", () => { clearInterval(dlg.timer); dlg.replaceChildren(); });
+// Clear on close, unless it is open again by the time the event arrives (a
+// close event is queued, so a quick close-then-open would otherwise wipe the new content).
+dlg.addEventListener("close", () => { if (!dlg.open) { clearInterval(dlg.timer); dlg.replaceChildren(); } });
 const title = (text, sub) => [h("h3", { id: "dlg-title" }, text), sub ? h("p", { class: "muted", style: "margin:0" }, sub) : null];
 const summary = (rows) => h("div", { class: "summary" }, rows.filter(Boolean).map(([k, v]) => h("div", {}, h("span", {}, k), h("span", {}, v))));
 function fail(where, e) { if (e.message !== "signed out") where.replaceChildren(notice("error", e.message)); }
@@ -371,6 +375,7 @@ async function openAlert(n) {
   if (d.transaction_id) return receiptDialog(d.transaction_id);
   closeDialog();
   if (n.kind.startsWith("schedule.")) return go("#/recurring");
+  if (n.kind.startsWith("approval.")) return go("#/approvals");
   if (n.account_id) return go(`#/account/${n.account_id}`);
 }
 bell.addEventListener("click", openAlerts);
@@ -585,8 +590,33 @@ function sendDialog(fromId) {
     const to = who.to;
     if (minor > src.available && !src.allow_negative)
       return fail(status, new Error(`${src.name} has only ${money(src.available, src.currency)} available.`));
-    const confirm = h("button", { class: "primary" }, `Send ${money(minor, src.currency)}`);
+    const ctl = await api("GET", `/accounts/${src.id}/controls`).then((r) => r.data).catch(() => null);
+    const needsSecond = ctl?.approval_threshold != null && minor >= ctl.approval_threshold;
     const err = h("div");
+    const ask = async () => {
+      try {
+        const { data } = await api("POST", "/payment-requests",
+          { from_account: src.id, to_account: to, amount: minor, memo: memo.value.trim() || null }, key);
+        openDialog(title("Sent for approval"),
+          notice("info", "Nothing has moved yet. Someone else who can use this account has to approve it; they have been told."),
+          summary([["Amount", money(data.amount, data.currency)], ["From", nameOf(data.from_account)],
+                   ["To", who.label], ["Expires", when(data.expires_at)]]),
+          h("div", { class: "actions" },
+            h("button", { onclick: () => { closeDialog(); go("#/approvals"); } }, "See approvals"),
+            h("button", { class: "primary", onclick: closeDialog }, "Done")));
+      } catch (e) { fail(err, e); }
+    };
+    if (needsSecond) {
+      const askBtn = h("button", { class: "primary", onclick: ask }, `Ask for approval of ${money(minor, src.currency)}`);
+      openDialog(title("This payment needs a second person", "Nothing moves until someone else approves it."),
+        h("div", { class: "hero" }, h("div", { class: "big" }, money(minor, src.currency))),
+        notice("info", `Payments of ${money(ctl.approval_threshold, src.currency)} or more from ${src.name} need another person's approval.`),
+        summary([["From", `${src.name} · #${src.id}`], ["To", who.label], memo.value.trim() ? ["Note", memo.value.trim()] : null]),
+        err,
+        h("div", { class: "actions" }, h("button", { onclick: step1 }, "Back"), askBtn));
+      return askBtn.focus();
+    }
+    const confirm = h("button", { class: "primary" }, `Send ${money(minor, src.currency)}`);
     confirm.onclick = async () => {
       confirm.disabled = true; confirm.textContent = "Sending…";
       try {
@@ -594,7 +624,12 @@ function sendDialog(fromId) {
           { from_account: src.id, to_account: to, amount: minor, memo: memo.value.trim() || null }, key);
         const saveError = who.saveAs ? await savePayee(who.saveAs, to) : null;
         done(data, replayed, who.saveAs && !saveError ? `Saved ${who.saveAs} as a payee.` : saveError);
-      } catch (e) { fail(err, e); confirm.disabled = false; confirm.textContent = `Send ${money(minor, src.currency)}`; }
+      } catch (e) {
+        confirm.disabled = false; confirm.textContent = `Send ${money(minor, src.currency)}`;
+        if (e.code !== "needs_approval") return fail(err, e);
+        // The bar changed since this screen opened: offer the request instead.
+        err.replaceChildren(notice("info", e.message), h("button", { onclick: ask }, "Ask for approval instead"));
+      }
     };
     openDialog(title("Check before you send", "Payments cannot be edited afterwards; a mistake is fixed with a refund."),
       h("div", { class: "hero" }, h("div", { class: "big" }, money(minor, src.currency))),
@@ -892,8 +927,34 @@ function controlsDialog(a, ctl, said) {
           ctl.daily_limit != null && !(ctl.raise_pending && ctl.pending_limit == null)
             ? h("button", { type: "button", class: "link", onclick: () => after(`/accounts/${a.id}/daily-limit`, "PUT", { daily_limit: null },
                 (d) => `The limit comes off ${when(d.pending_from)}.`) }, "Remove limit") : null))),
+    approvalControl(a, ctl, after, status),
     status,
     h("div", { class: "actions" }, h("button", { onclick: closeDialog }, "Close")));
+}
+
+function approvalControl(a, ctl, after, status) {
+  const cur = a.currency, { input, field } = amountInput(cur, "bar");
+  const now = ctl.approval_threshold == null ? "Off: any payment goes straight through"
+                                             : `Payments of ${money(ctl.approval_threshold, cur)} or more need someone else to approve them`;
+  return h("div", { class: "control" },
+    h("h4", {}, "Second approval"),
+    h("p", { class: "muted small", style: "margin:0 0 6px" }, `${now}.`),
+    ctl.threshold_change_pending ? notice("info", `${ctl.pending_threshold == null ? "Turning off" : "Changing to " + money(ctl.pending_threshold, cur)} ${when(ctl.threshold_from)}. Set a lower amount to cancel.`) : null,
+    h("form", { onsubmit: (ev) => {
+        ev.preventDefault();
+        let minor;
+        try { minor = parseAmount(input.value, cur); } catch (e) { return fail(status, e); }
+        after(`/accounts/${a.id}/approval-threshold`, "PUT", { approval_threshold: minor }, (d) => d.threshold_change_pending
+          ? `That loosens the rule, so it starts ${when(d.threshold_from)}.`
+          : `Done. Payments of ${money(d.approval_threshold, cur)} or more now need a second person.`);
+      } },
+      h("label", { for: "bar" }, "Needs approval from"), field,
+      h("p", { class: "muted small" }, "Making the rule stricter is instant. Loosening or turning it off takes 24 hours."),
+      h("div", { class: "row" },
+        h("button", { class: "primary", type: "submit" }, "Set"),
+        ctl.approval_threshold != null && !(ctl.threshold_change_pending && ctl.pending_threshold == null)
+          ? h("button", { type: "button", class: "link", onclick: () => after(`/accounts/${a.id}/approval-threshold`, "PUT",
+              { approval_threshold: null }, (d) => `Second approval turns off ${when(d.threshold_from)}.`) }, "Turn off") : null)));
 }
 
 // ---------------------------------------------------------------- balance on a date
@@ -1032,6 +1093,47 @@ function addPayeeDialog() {
 
 // ---------------------------------------------------------------- recurring payments
 
+// ---------------------------------------------------------------- approvals
+
+async function renderApprovals(flash) {
+  const [{ data: list }] = await Promise.all([api("GET", "/payment-requests"), loadAccounts()]);
+  const waiting = list.filter((x) => x.status === "pending"), decided = list.filter((x) => x.status !== "pending");
+  const tag = { pending: "tag warn", approved: "tag", rejected: "tag bad", cancelled: "tag", expired: "tag" };
+  const row = (x) => h("tr", {},
+    h("td", {}, h("b", {}, `${nameOf(x.from_account)} → ${nameOf(x.to_account)}`), h("span", { class: tag[x.status] }, x.status),
+      h("div", { class: "small muted" }, `Asked by ${x.requested_by === state.me.client_id ? "you" : x.requested_by} · ${when(x.created_at)}`
+        + (x.memo ? ` · ${x.memo}` : "")),
+      x.decided_by ? h("div", { class: "small muted" }, `${x.status[0].toUpperCase() + x.status.slice(1)} by ${x.decided_by === state.me.client_id ? "you" : x.decided_by}`) : null),
+    h("td", { class: "num" }, money(x.amount, x.currency)),
+    h("td", { class: "num" },
+      x.can_decide ? [h("button", { class: "small primary", onclick: () => decideRequest(x, "approve") }, "Approve"), " ",
+                      h("button", { class: "small danger", onclick: () => decideRequest(x, "reject") }, "Reject")] : null,
+      x.can_cancel ? h("button", { class: "small", onclick: () => decideRequest(x, "cancel") }, "Cancel") : null,
+      x.status === "pending" && !x.can_decide && !x.can_cancel ? h("span", { class: "small muted" }, "waiting") : null,
+      x.transaction_id ? h("button", { class: "small", onclick: () => receiptDialog(x.transaction_id) }, "Receipt") : null));
+  const table = (rows, empty) => h("div", { class: "panel" }, rows.length ? h("table", {},
+    h("thead", {}, h("tr", {}, h("th", {}, "Payment"), h("th", { class: "num" }, "Amount"), h("th", {}))),
+    h("tbody", {}, rows.map(row))) : h("div", { class: "empty" }, empty));
+  show(
+    h("h1", {}, "Approvals"),
+    flash || null,
+    h("p", { class: "muted" }, "Large payments from an account with a second-approval rule wait here. Anyone else who can use the account may approve; nobody approves their own. Requests expire after 7 days."),
+    h("h2", {}, `Waiting (${waiting.length})`), table(waiting, "Nothing is waiting."),
+    decided.length ? [h("h2", {}, "Decided"), table(decided.slice(0, 20), "")] : null);
+}
+
+async function decideRequest(x, action) {
+  const what = `${money(x.amount, x.currency)} from ${nameOf(x.from_account)} to ${nameOf(x.to_account)}`;
+  const ask = { approve: `Approve and pay ${what} now?`, reject: `Reject ${what}? It cannot be approved afterwards.`,
+                cancel: `Withdraw your request for ${what}?` }[action];
+  if (!confirm(ask)) return;
+  try {
+    await api("POST", `/payment-requests/${x.id}/${action}`);
+    renderApprovals(notice("ok", { approve: `Approved. ${what} is paid.`, reject: "Rejected. Nothing was paid.",
+                                   cancel: "Withdrawn. Nothing was paid." }[action]));
+  } catch (e) { renderApprovals(notice("error", e.message)); }
+}
+
 async function renderRecurring(flash) {
   const [{ data: list }] = await Promise.all([api("GET", "/schedules"), loadAccounts(), loadPayees()]);
   const statusTag = { active: "tag", paused: "tag warn", cancelled: "tag", finished: "tag" };
@@ -1154,6 +1256,7 @@ function renderCurrent() {
   if (m) return renderAccount(Number(m[1]));
   if (location.hash === "#/payees") return renderPayees();
   if (location.hash === "#/recurring") return renderRecurring();
+  if (location.hash === "#/approvals") return renderApprovals();
   return renderAccounts();
 }
 

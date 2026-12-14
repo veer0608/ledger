@@ -35,7 +35,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg_pool import ConnectionPool
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
-from . import controls, core, db, disputes, fx, notifications, schedules
+from . import approvals, controls, core, db, disputes, fx, notifications, schedules
 
 # The web page, one self-contained file with no build step and nothing loaded from elsewhere.
 PAGE = Path(__file__).parent / "static" / "index.html"
@@ -137,6 +137,21 @@ class LimitIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     daily_limit: Amount | None  # null removes the limit (after 24 hours, like any raise)
+
+
+class ThresholdIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    approval_threshold: Amount | None  # null: no second approval (after 24 hours, like any loosening)
+
+
+class PaymentRequestIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    from_account: int
+    to_account: int
+    amount: Amount
+    memo: Annotated[str | None, Field(max_length=500)] = None
 
 
 class ReadIn(BaseModel):
@@ -248,6 +263,47 @@ def create_app(pool: ConnectionPool | None = None) -> FastAPI:
     def unfreeze(account_id: int, who: dict = Depends(client), c=Depends(conn)):
         controller(c, who, account_id)
         return controls.set_frozen(c, account_id, False)
+
+    @app.put("/accounts/{account_id}/approval-threshold")
+    def set_approval_threshold(account_id: int, body: ThresholdIn, who: dict = Depends(client), c=Depends(conn)):
+        """Payments of this much or more need a second person. Lowering is instant; raising or removing waits 24 hours."""
+        controller(c, who, account_id)
+        return controls.set_approval_threshold(c, account_id, body.approval_threshold)
+
+    @app.post("/payment-requests", status_code=201)
+    def create_payment_request(body: PaymentRequestIn, response: Response, idempotency_key: IdempotencyKey,
+                               who: dict = Depends(client), c=Depends(conn)):
+        """Ask for a payment that needs a second person. Nothing moves until someone else approves it."""
+        r, replayed = approvals.request(c, who, key=idempotency_key, from_account=body.from_account,
+                                        to_account=body.to_account, amount=body.amount, memo=body.memo)
+        if replayed:
+            response.status_code = 200
+            response.headers["Idempotent-Replayed"] = "true"
+        return r
+
+    @app.get("/payment-requests")
+    def list_payment_requests(status: Literal["pending", "approved", "rejected", "cancelled", "expired"] | None = None,
+                              who: dict = Depends(client), c=Depends(conn)):
+        """Requests this key made or may decide, waiting ones first. can_decide / can_cancel say what it may do."""
+        return approvals.list_for(c, who, status)
+
+    @app.get("/payment-requests/{request_id}")
+    def get_payment_request(request_id: int, who: dict = Depends(client), c=Depends(conn)):
+        return approvals.visible(c, who, request_id)
+
+    @app.post("/payment-requests/{request_id}/approve")
+    def approve_payment_request(request_id: int, who: dict = Depends(client), c=Depends(conn)):
+        """Approve and pay, in one transaction. Not your own request. If the payment fails, it stays pending."""
+        return approvals.approve(c, who, request_id)
+
+    @app.post("/payment-requests/{request_id}/reject")
+    def reject_payment_request(request_id: int, who: dict = Depends(client), c=Depends(conn)):
+        return approvals.reject(c, who, request_id)
+
+    @app.post("/payment-requests/{request_id}/cancel")
+    def cancel_payment_request(request_id: int, who: dict = Depends(client), c=Depends(conn)):
+        """The maker withdraws their own request."""
+        return approvals.cancel(c, who, request_id)
 
     @app.put("/accounts/{account_id}/daily-limit")
     def set_daily_limit(account_id: int, body: LimitIn, who: dict = Depends(client), c=Depends(conn)):
