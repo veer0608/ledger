@@ -564,6 +564,35 @@ What a client may do:
 The core functions do not check ownership. Jobs, migrations and the demo
 are trusted callers; the API is where an outside request becomes one of them.
 
+### The public demo
+
+`LEDGER_DEMO=1` turns a deployment into a sandbox anyone can try:
+
+- **Two people, made-up money.** Asha and Ravi each have an account and
+  share "Home (joint)", which needs a second person for ₹5,000 or more. A
+  few payments, a payee and a recurring payment are seeded so nothing starts
+  empty.
+- **One-click sign-in.** `GET /demo` hands out both people's keys and the
+  sign-in page shows a button for each. They are ordinary clients, not
+  admins, and the bank account that funds everyone belongs to the owner, so
+  a visitor gets what any customer would get and cannot mint money.
+- **A daily reset.** Every 15 minutes the service checks the data's age;
+  after 24 hours it wipes and seeds again with new keys. A restart keeps the
+  data but issues new keys, since a key is stored only as its hash.
+- **The timers run in-process**: due recurring payments, expired holds,
+  buffer sweeps.
+- **A per-address limit** of 30 writes and 240 reads a minute (429 after).
+
+`render.yaml` deploys it on Render's free plan with a free
+[Neon](https://neon.com) Postgres (Render deletes its own free databases
+after 30 days). Paste Neon's direct connection string as `DATABASE_URL`;
+Render generates `LEDGER_APP_PASSWORD`. Neon's owner is not a superuser;
+against such an owner the schema migrates and every test passes except five
+that need a superuser setting to stage a corrupted ledger for the audit to
+catch. The free web
+service sleeps when idle, so the first visit after a quiet spell takes a
+minute.
+
 ### The web page
 
 `.venv\Scripts\uvicorn ledger.api:app`, then open `http://127.0.0.1:8000/` and
@@ -883,8 +912,9 @@ ledger/schedules.py saved payees and recurring payments, and their runner
 ledger/notifications.py  the alert inbox, worded
 ledger/controls.py  freeze, daily limit and approval threshold
 ledger/approvals.py  payment requests and their decisions
+ledger/sandbox.py   the public demo: seed, daily reset, rate limit
 ledger/static/      the web page (one HTML file)
 ledger/bench.py     throughput: one hot account vs shards or buffers vs none
 ledger/demo.py      end-to-end run
-tests/              329 tests: core, holds, shard groups, receive buffers, currencies, payees, recurring payments, notifications, controls, approvals, disputes, closing the books, events and the relay, API keys and ownership, raw-SQL attacks as the app role, races, API, reconciliation
+tests/              337 tests: core, holds, shard groups, receive buffers, currencies, payees, recurring payments, notifications, controls, approvals, the demo, disputes, closing the books, events and the relay, API keys and ownership, raw-SQL attacks as the app role, races, API, reconciliation
 ```

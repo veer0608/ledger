@@ -84,6 +84,7 @@
   .notice.ok { background: color-mix(in srgb, var(--good) 12%, transparent); color: var(--good); }
   .notice.info { background: color-mix(in srgb, var(--accent) 10%, transparent); }
   .signin { max-width: 440px; margin: 80px auto; padding: 28px; }
+  .signin .demo:not(:empty) { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--line, #ddd); }
   label { display: block; font-size: 14px; font-weight: 600; margin: 14px 0 6px; }
   input, select { width: 100%; font: inherit; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--line);
                   background: var(--bg); color: var(--ink); }
@@ -395,6 +396,7 @@ function signOut(message) {
 }
 
 function renderSignIn(message) {
+  const demoBox = h("div", { class: "demo" });
   const input = h("input", { id: "key", type: "password", autocomplete: "off", spellcheck: "false", required: true, placeholder: "lk_..." });
   const err = h("div");
   show(h("form", { class: "panel signin", onsubmit: async (ev) => {
@@ -406,8 +408,22 @@ function renderSignIn(message) {
     h("p", { class: "muted" }, "Paste the API key you were given. It is kept only in this tab and forgotten when you close it."),
     message ? notice("error", message) : null, err,
     h("label", { for: "key" }, "API key"), input,
-    h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Sign in"))));
+    h("div", { class: "actions" }, h("button", { class: "primary", type: "submit" }, "Sign in")),
+    demoBox));
   input.focus();
+  // A demo server hands out its people's keys at /demo; anywhere else it is a 404.
+  fetch("/demo").then(r => r.ok ? r.json() : null).then(d => {
+    if (!d || !d.people.length) return;
+    const when = d.next_reset ? new Date(d.next_reset).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" }) : "daily";
+    demoBox.replaceChildren(
+      h("h2", {}, "Try the demo"),
+      h("p", { class: "muted" }, `Made-up money, two people who share a joint account. Everything resets ${d.next_reset ? "at " + when : "daily"}.`),
+      h("div", { class: "actions" }, ...d.people.map(p => h("button", { type: "button", onclick: async () => {
+          sessionStorage.setItem(KEY, p.key);
+          try { await start(); } catch (e) { fail(err, e); }
+        } }, `Sign in as ${p.name}`))),
+      h("p", { class: "muted" }, "Try: send money, ask for approval of ₹5,000 or more from Home (joint) and approve it as the other person, freeze an account, convert to dollars."));
+  }).catch(() => {});
 }
 
 async function start() {

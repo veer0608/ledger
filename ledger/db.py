@@ -94,7 +94,9 @@ def app_url() -> str:
     return as_app_role(owner)
 
 
-def make_pool(url: str, max_size: int = 20) -> ConnectionPool:
+def make_pool(url: str, max_size: int | None = None) -> ConnectionPool:
+    # A hosted free Postgres allows few connections: LEDGER_POOL_SIZE caps the pool.
+    max_size = max_size or int(os.environ.get("LEDGER_POOL_SIZE", "20"))
     # autocommit, so each `with conn.transaction()` in core.py is a real
     # top-level transaction rather than a savepoint inside an implicit one.
     return ConnectionPool(url, min_size=1, max_size=max_size, kwargs={"autocommit": True}, open=True)

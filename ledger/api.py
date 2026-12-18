@@ -35,7 +35,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg_pool import ConnectionPool
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
-from . import approvals, controls, core, db, disputes, fx, notifications, schedules
+from . import approvals, controls, core, db, disputes, fx, notifications, sandbox, schedules
 
 # The web page, one self-contained file with no build step and nothing loaded from elsewhere.
 PAGE = Path(__file__).parent / "static" / "index.html"
@@ -171,11 +171,38 @@ def create_app(pool: ConnectionPool | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         owned = pool is None
         app.state.pool = pool or db.make_pool(db.app_url())
+        demo = sandbox.start() if sandbox.enabled() and owned else None
         yield
+        if demo:
+            demo.stop()
         if owned:
             app.state.pool.close()
 
     app = FastAPI(title="ledger", version="0.1.0", lifespan=lifespan)
+
+    if sandbox.enabled():
+        # The public demo hands out keys, so it limits each address instead.
+        limiter = sandbox.RateLimit()
+
+        @app.middleware("http")
+        async def rate_limit(request: Request, call_next):
+            # Behind a proxy (Render) the visitor is the first X-Forwarded-For address.
+            address = (request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+                       or (request.client.host if request.client else "unknown"))
+            kind = "read" if request.method in ("GET", "HEAD", "OPTIONS") else "write"
+            if not limiter.allow(address, kind):
+                return JSONResponse(status_code=429, headers={"Retry-After": "60"},
+                                    content={"error": "rate_limited",
+                                             "detail": "too many requests from your address; wait a minute and try again"})
+            return await call_next(request)
+
+    @app.get("/demo", include_in_schema=False)
+    def demo_info():
+        """Demo only: the two demo people's keys, so a visitor can sign in with one click."""
+        box = sandbox.get()
+        if not sandbox.enabled() or box is None:
+            raise core.NotFound("this ledger is not running as a demo")
+        return box.public()
 
     def conn(request: Request):
         with request.app.state.pool.connection() as c:
@@ -515,6 +542,11 @@ def create_app(pool: ConnectionPool | None = None) -> FastAPI:
         """Mark some (ids) or all of this key's alerts read."""
         changed = notifications.mark_read(c, who["id"], body.ids if body else None)
         return {"marked": changed, "unread": notifications.unread_count(c, who["id"])}
+
+    @app.get("/healthz", include_in_schema=False)
+    def alive():
+        """For a host's health checks: the process answers. No database, so frequent checks cost nothing."""
+        return {"ok": True}
 
     @app.get("/health")
     def health(c=Depends(conn)):

@@ -1,0 +1,31 @@
+# Render blueprint for the public demo (LEDGER_DEMO=1): made-up money, two demo
+# people, reset daily. The database is a free Neon Postgres, not Render's own,
+# because Render deletes a free database after 30 days.
+services:
+  - type: web
+    name: ledger-demo
+    runtime: python
+    plan: free
+    region: singapore
+    branch: main
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn ledger.api:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips '*'
+    # /healthz does not touch the database, so health checks never wake it.
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      - key: LEDGER_DEMO
+        value: "1"
+      # The owner connection string from Neon (the direct one, not "-pooler":
+      # the app keeps prepared statements). Pasted in the dashboard, never here.
+      - key: DATABASE_URL
+        sync: false
+      # Password for the ledger_app role the service runs as; Render makes one up.
+      - key: LEDGER_APP_PASSWORD
+        generateValue: true
+      # Neon's free plan allows few connections.
+      - key: LEDGER_POOL_SIZE
+        value: "5"
+      - key: PYTHONUNBUFFERED
+        value: "1"

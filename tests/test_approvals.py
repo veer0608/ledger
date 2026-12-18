@@ -117,11 +117,15 @@ def test_a_failed_payment_leaves_the_request_waiting(conn, setup):
 
 def test_an_expired_request_cannot_be_approved(conn, owner_conn, setup):
     a, b = setup
-    r = ask(conn, a, b)
-    with owner_conn.transaction():  # the guard refuses even the owner; step around it for this setup only
-        owner_conn.execute("SET LOCAL session_replication_role = replica")
-        owner_conn.execute("UPDATE payment_requests SET expires_at = created_at + interval '1 microsecond'")
-    assert approvals.get(conn, r["id"])["status"] == "expired"
+    # The app cannot set an expiry, and the guard refuses edits even from the
+    # owner, so the owner files one that is already a week old.
+    rid = owner_conn.execute(
+        """INSERT INTO payment_requests (client_id, idempotency_key, request_hash, from_account, to_account, currency,
+                                         amount, created_at, expires_at)
+           VALUES ('maker', 'old', 'h', %s, %s, 'INR', 5000, now() - interval '8 days', now() - interval '1 day')
+           RETURNING id""", (a, b)).fetchone()[0]
+    r = approvals.get(conn, rid)
+    assert r["status"] == "expired"
     with pytest.raises(core.Conflict, match="expired"):
         approvals.approve(conn, CHECKER, r["id"])
 
